@@ -85,12 +85,6 @@ O LockPad foi construído em **Rust nativo** com foco em resistência contra ace
 | **Anti-Captura & Travas Locais** | `SetWindowDisplayAffinity` (`WDA_EXCLUDEFROMCAPTURE`), `Hidden + System`, lock `.lockpad.guard` e ACL NTFS `(DE)` | Mitigam capturas padrão do Windows e exclusões acidentais da pasta/executável portátil enquanto o aplicativo está ativo. |
 | **Proteção da Interface & Rotas** | **CSP** restritiva (`script-src 'self'; object-src 'none'`), Sanitização HTML AST, CORS restrito e anti-path-traversal | Bloqueia execução de scripts remotos/XSS, acesso cross-origin às mídias internas (`vault://` / `pubmedia://`) e tentativas de fuga de diretório (`../`), além de travar o cofre sem desligar o PC em caso de adulteração ou força bruta. |
 
-### Boas Práticas & Modelo de Ameaça (Transparência)
-
-- **Força da Senha Mestra:** Mesmo com `Argon2id` (`128 MiB` / `4` iterações), senhas curtas ou óbvias continuam vulneráveis caso um atacante copie os arquivos do cofre para quebra offline em hardware dedicado. Use uma senha ou frase mestre longa e única.
-- **Limites do Sistema Operacional (SSDs & Mesmo Contexto de Usuário):** Travas NTFS, atributos ocultos e proteção de captura do Windows protegem contra usuários comuns e exclusões acidentais, mas **não substituem** a segurança do sistema operacional contra malwares ou atacantes com privilégios administrativos no mesmo usuário enquanto o sistema estiver comprometido, nem contra gravação por câmera externa.
-- **Foco na Qualidade da Implementação:** O modelo de segurança do LockPad prioriza correção criptográfica real (nonces de 192 bits aleatórios ou prefixados + contador único, AADs distintos por contexto, escritas atômicas, zero segredos em logs/arquivos temporários e máquina de estados rígida no P2P), sem recorrer a mecanismos invasivos como desligamento forçado do PC.
-
 ---
 
 ## Benefícios
