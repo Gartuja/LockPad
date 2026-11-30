@@ -10,6 +10,8 @@ const ICE_SERVERS: RTCIceServer[] = [
 let activePc: RTCPeerConnection | null = null;
 let activeDc: RTCDataChannel | null = null;
 let sessionToken = 0;
+let activeChannelToken = 0;
+let txQueue: Promise<void> = Promise.resolve();
 let rxQueue: Promise<void> = Promise.resolve();
 let txListenerUnlisten: UnlistenFn | null = null;
 let byeListenerUnlisten: UnlistenFn | null = null;
@@ -68,6 +70,8 @@ function waitForIceGathering(
 }
 
 function teardownSocketsOnly(): void {
+  activeChannelToken += 1;
+  txQueue = Promise.resolve();
   rxQueue = Promise.resolve();
   if (activeDc) {
     try {
@@ -110,20 +114,37 @@ export async function initWebrtcTxListener(): Promise<UnlistenFn> {
   if (txListenerUnlisten) {
     return txListenerUnlisten;
   }
-  const unlisten = await listen<number[]>("p2p-webrtc-tx", async (ev) => {
-    const dc = activeDc;
-    if (!dc || dc.readyState !== "open") return;
-    // Gentle SCTP backpressure for photos/videos so buffers never overflow
-    while (dc.readyState === "open" && dc.bufferedAmount > 256 * 1024) {
-      await new Promise((r) => setTimeout(r, 15));
-    }
-    if (dc.readyState === "open") {
-      try {
-        dc.send(new Uint8Array(ev.payload));
-      } catch {
-        // Handled by onclose/onerror
+  const unlisten = await listen<number[]>("p2p-webrtc-tx", (ev) => {
+    const payload = ev.payload;
+    const expectedChanToken = activeChannelToken;
+    txQueue = txQueue.then(async () => {
+      const dc = activeDc;
+      if (
+        activeChannelToken !== expectedChanToken ||
+        !dc ||
+        dc.readyState !== "open"
+      ) {
+        return;
       }
-    }
+      // Strict FIFO backpressure so chunks NEVER overtake each other on tx_seq/rx_seq
+      while (
+        activeChannelToken === expectedChanToken &&
+        dc.readyState === "open" &&
+        dc.bufferedAmount > 256 * 1024
+      ) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      if (
+        activeChannelToken === expectedChanToken &&
+        dc.readyState === "open"
+      ) {
+        try {
+          dc.send(new Uint8Array(payload));
+        } catch {
+          // Handled by onclose/onerror
+        }
+      }
+    });
   });
   txListenerUnlisten = unlisten;
   return () => {

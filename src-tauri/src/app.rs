@@ -443,8 +443,8 @@ async fn open_note_window(
     let mut builder =
         tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::App(url.into()))
             .title("LockPad — Nota")
-            .inner_size(295.0, 220.0)
-            .min_inner_size(220.0, 160.0)
+            .inner_size(400.0, 310.0)
+            .min_inner_size(340.0, 240.0)
             .resizable(true)
             .decorations(false)
             .transparent(false)
@@ -1313,15 +1313,10 @@ pub fn run() {
 
                 let show_item = MenuItemBuilder::with_id("tray_show", "Abrir LockPad")
                     .build(app)?;
-                let unlock_item = MenuItemBuilder::with_id(
-                    "tray_unlock_delete",
-                    "Desbloquear / Excluir LockPad...",
-                )
-                .build(app)?;
-                let quit_item = MenuItemBuilder::with_id("tray_quit", "Sair do LockPad")
+                let quit_item = MenuItemBuilder::with_id("tray_quit", "Fechar LockPad")
                     .build(app)?;
                 let tray_menu = MenuBuilder::new(app)
-                    .items(&[&show_item, &unlock_item, &quit_item])
+                    .items(&[&show_item, &quit_item])
                     .build()?;
 
                 let mut tray_builder = TrayIconBuilder::new()
@@ -1335,14 +1330,6 @@ pub fn run() {
                                 let _ = win.unminimize();
                                 let _ = win.set_focus();
                             }
-                        }
-                        "tray_unlock_delete" => {
-                            if let Some(win) = app.get_webview_window("main") {
-                                let _ = win.show();
-                                let _ = win.unminimize();
-                                let _ = win.set_focus();
-                            }
-                            let _ = app.emit("open-settings-danger", ());
                         }
                         "tray_quit" => {
                             let state = app.state::<Arc<AppRuntime>>();
