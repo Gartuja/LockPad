@@ -772,7 +772,35 @@ body,
 .dock-tools {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
+}
+
+.dock-share-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  border: 1px solid rgba(99, 140, 255, 0.48);
+  background: var(--accent-soft);
+  color: var(--accent);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: transform 0.14s ease, filter 0.14s ease, border-color 0.14s ease;
+}
+
+.dock-share-btn:hover {
+  filter: brightness(1.15);
+  transform: translateY(-1px);
+}
+
+.dock-share-btn.connected {
+  border-color: rgba(16, 185, 129, 0.65);
+  background: rgba(16, 185, 129, 0.18);
+  color: #10b981;
+}
+
+.dock-share-btn.hosting {
+  box-shadow: 0 0 0 2px rgba(99, 140, 255, 0.28);
 }
 
 /* Modal / Overlay */

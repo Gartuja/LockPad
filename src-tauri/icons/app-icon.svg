@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#172b6b"/>
+      <stop offset="100%" stop-color="#09112b"/>
+    </linearGradient>
+    <linearGradient id="pad" x1="112" y1="90" x2="360" y2="410" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#dbeafe"/>
+      <stop offset="100%" stop-color="#93c5fd"/>
+    </linearGradient>
+    <linearGradient id="lockBody" x1="256" y1="248" x2="410" y2="424" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#638cff"/>
+      <stop offset="100%" stop-color="#3b5bdb"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded squircle app tile -->
+  <rect x="20" y="20" width="472" height="472" rx="108" fill="url(#bg)" stroke="#638cff" stroke-opacity="0.45" stroke-width="10"/>
+
+  <!-- Sticky Notepad in back -->
+  <path d="M118 102C118 85.4315 131.431 72 148 72H302L364 134V372C364 388.569 350.569 402 334 402H148C131.431 402 118 388.569 118 372V102Z" fill="url(#pad)"/>
+  <!-- Folded corner -->
+  <path d="M302 72V118C302 126.837 309.163 134 318 134H364L302 72Z" fill="#60a5fa"/>
+  <!-- Notepad text lines -->
+  <rect x="154" y="156" width="132" height="20" rx="10" fill="#1e3a8a" fill-opacity="0.55"/>
+  <rect x="154" y="202" width="166" height="20" rx="10" fill="#1e3a8a" fill-opacity="0.4"/>
+  <rect x="154" y="248" width="110" height="20" rx="10" fill="#1e3a8a" fill-opacity="0.35"/>
+
+  <!-- Padlock shadow -->
+  <rect x="234" y="232" width="184" height="198" rx="34" fill="#050b1f" fill-opacity="0.45"/>
+
+  <!-- Padlock shackle -->
+  <path d="M280 248V212C280 183.281 303.281 160 332 160C360.719 160 384 183.281 384 212V248" stroke="#e0e7ff" stroke-width="26" stroke-linecap="round"/>
+
+  <!-- Padlock body in front -->
+  <rect x="246" y="244" width="172" height="158" rx="30" fill="url(#lockBody)" stroke="#c7d2fe" stroke-width="8"/>
+  <!-- Keyhole -->
+  <circle cx="332" cy="312" r="18" fill="#09112b"/>
+  <rect x="323" y="320" width="18" height="36" rx="9" fill="#09112b"/>
+</svg>

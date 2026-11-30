@@ -4,17 +4,16 @@ import {
   Check,
   Copy,
   Download,
-  FileUp,
   Lock,
   MessageSquare,
   Paperclip,
-  Radio,
   Send,
   ShieldCheck,
   StickyNote as StickyIcon,
   Wifi,
   X,
 } from "lucide-react";
+import { ShareSignalIcon } from "./Icons";
 import { api, formatBytes } from "../api";
 import { getStrings } from "../i18n";
 import type {
@@ -220,7 +219,9 @@ export const ShareModal: React.FC<ShareModalProps> = ({
       >
         <div className="modal-header">
           <div className="modal-title">
-            <Radio size={17} style={{ color: isConnected ? "#10b981" : "var(--accent)" }} />
+            <span style={{ color: isConnected ? "#10b981" : "var(--accent)", display: "inline-flex" }}>
+              <ShareSignalIcon size={18} />
+            </span>
             {t.p2pTitle}
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -455,7 +456,7 @@ export const ShareModal: React.FC<ShareModalProps> = ({
                   style={{ flex: 1, padding: "6px 8px", fontSize: 12 }}
                   onClick={() => setActiveTab("send")}
                 >
-                  <FileUp size={13} /> {t.p2pSendTab}
+                  <ShareSignalIcon size={14} /> {t.p2pSendTab}
                 </button>
               )}
               <button

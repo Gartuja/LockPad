@@ -12,11 +12,9 @@ import {
   Minus,
   Moon,
   Plus,
-  Radio,
   Search,
   Settings,
   ShieldCheck,
-  StickyNote as StickyIcon,
   Sun,
   X,
 } from "lucide-react";
@@ -38,6 +36,7 @@ import { UninstallGate } from "./components/UninstallGate";
 import { PopoutNoteView } from "./components/PopoutNoteView";
 import { OnboardingScreen } from "./components/OnboardingScreen";
 import { ShareModal } from "./components/ShareModal";
+import { LockPadIcon, ShareSignalIcon } from "./components/Icons";
 
 const DEFAULT_PREFS: AppPreferences = {
   theme: "dark",
@@ -114,7 +113,7 @@ export const App: React.FC = () => {
   const [quickUnlockError, setQuickUnlockError] = useState<string | null>(null);
   const [showCloseConfirm, setShowCloseConfirm] = useState(false);
   const [detachedIds, setDetachedIds] = useState<string[]>([]);
-  const [appVersion, setAppVersion] = useState("2.1.0");
+  const [appVersion, setAppVersion] = useState("2.1.1");
   const [storeLoaded, setStoreLoaded] = useState(false);
   const [banner, setBanner] = useState<{ text: string; isError?: boolean } | null>(null);
   const t = getStrings(preferences.language);
@@ -621,7 +620,7 @@ export const App: React.FC = () => {
       <header className="titlebar" data-tauri-drag-region>
         <div className="titlebar-left" data-tauri-drag-region>
           <div className="brand-mark">
-            {isVaultView ? <ShieldCheck size={16} /> : <StickyIcon size={16} />}
+            {isVaultView ? <ShieldCheck size={16} /> : <LockPadIcon size={17} />}
           </div>
           <div className="brand-title" data-tauri-drag-region>
             <span>{isVaultView ? "LockPad Vault" : "LockPad"}</span>
@@ -764,22 +763,20 @@ export const App: React.FC = () => {
 
         <div className="dock-tools">
           <button
-            className="icon-btn"
+            className={`dock-share-btn ${
+              p2pSnapshot.status === "connected"
+                ? "connected"
+                : p2pSnapshot.status === "hosting"
+                ? "hosting"
+                : ""
+            }`}
             title={t.p2pTip}
-            style={{
-              color:
-                p2pSnapshot.status === "connected"
-                  ? "#10b981"
-                  : p2pSnapshot.status === "hosting"
-                  ? "var(--accent)"
-                  : undefined,
-            }}
             onClick={() => {
               api.p2pGetState().then(setP2pSnapshot).catch(() => {});
               setShowShare(true);
             }}
           >
-            <Radio size={16} />
+            <ShareSignalIcon size={18} />
           </button>
           <button
             className="icon-btn"
