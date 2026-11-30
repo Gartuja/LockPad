@@ -86,6 +86,7 @@ export interface VaultManifest {
   notes: StickyNote[];
   folders: VaultFolder[];
   files: VaultFile[];
+  note_blobs?: VaultFile[];
 }
 
 export interface VaultStatus {
@@ -107,4 +108,58 @@ export interface UpdateCheckResult {
   download_url: string | null;
   asset_name: string | null;
   notes: string;
+}
+
+export interface P2pChatMessage {
+  id: string;
+  sender: string;
+  from_self: boolean;
+  text: string;
+  timestamp: string;
+}
+
+export interface P2pAttachmentInfo {
+  id: string;
+  name: string;
+  mime_type: string;
+  kind: string;
+  size_bytes: number;
+}
+
+export interface P2pTransferItem {
+  id: string;
+  direction: "in" | "out";
+  kind: "note" | "file";
+  title: string;
+  note_content: string;
+  color: string;
+  is_checklist: boolean;
+  checklist: ChecklistItem[];
+  attachments: P2pAttachmentInfo[];
+  size_bytes: number;
+  bytes_transferred: number;
+  done: boolean;
+  source_is_vault: boolean;
+  saved_to: "public" | "vault" | "exported" | null;
+}
+
+export interface DiscoveredPeer {
+  id: string;
+  name: string;
+  ip: string;
+  port: number;
+}
+
+export interface P2pSnapshot {
+  status: "idle" | "hosting" | "connecting" | "connected";
+  device_name: string;
+  port: number;
+  local_ips: string[];
+  pairing_code: string;
+  peer_name: string | null;
+  sas_code: string | null;
+  error: string | null;
+  discovered_peers: DiscoveredPeer[];
+  messages: P2pChatMessage[];
+  transfers: P2pTransferItem[];
 }

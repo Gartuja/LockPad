@@ -3,6 +3,7 @@
 mod app;
 mod crypto;
 mod models;
+mod p2p;
 mod updater;
 mod vault;
 

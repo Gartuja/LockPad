@@ -12,6 +12,7 @@ import {
   Minus,
   Moon,
   Plus,
+  Radio,
   Search,
   Settings,
   ShieldCheck,
@@ -25,6 +26,7 @@ import { htmlToPlainText } from "./utils/richText";
 import type {
   AppPreferences,
   NoteAttachment,
+  P2pSnapshot,
   StickyNote,
   VaultManifest,
   VaultStatus,
@@ -35,6 +37,7 @@ import { SettingsModal } from "./components/SettingsModal";
 import { UninstallGate } from "./components/UninstallGate";
 import { PopoutNoteView } from "./components/PopoutNoteView";
 import { OnboardingScreen } from "./components/OnboardingScreen";
+import { ShareModal } from "./components/ShareModal";
 
 const DEFAULT_PREFS: AppPreferences = {
   theme: "dark",
@@ -92,12 +95,26 @@ export const App: React.FC = () => {
   const [focusedNoteId, setFocusedNoteId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [showSettings, setShowSettings] = useState(false);
+  const [showShare, setShowShare] = useState(false);
+  const [p2pSnapshot, setP2pSnapshot] = useState<P2pSnapshot>({
+    status: "idle",
+    device_name: "LockPad-PC",
+    port: 47382,
+    local_ips: [],
+    pairing_code: "",
+    peer_name: null,
+    sas_code: null,
+    error: null,
+    discovered_peers: [],
+    messages: [],
+    transfers: [],
+  });
   const [showQuickUnlock, setShowQuickUnlock] = useState(false);
   const [quickPass, setQuickPass] = useState("");
   const [quickUnlockError, setQuickUnlockError] = useState<string | null>(null);
   const [showCloseConfirm, setShowCloseConfirm] = useState(false);
   const [detachedIds, setDetachedIds] = useState<string[]>([]);
-  const [appVersion, setAppVersion] = useState("2.0.3");
+  const [appVersion, setAppVersion] = useState("2.1.0");
   const [storeLoaded, setStoreLoaded] = useState(false);
   const [banner, setBanner] = useState<{ text: string; isError?: boolean } | null>(null);
   const t = getStrings(preferences.language);
@@ -139,6 +156,7 @@ export const App: React.FC = () => {
     let unlistenPopoutClosed: (() => void) | undefined;
     let unlistenVaultUnlocked: (() => void) | undefined;
     let unlistenOpenSettings: (() => void) | undefined;
+    let unlistenP2p: (() => void) | undefined;
     let unlistenCloseReq: (() => void) | undefined;
 
     (async () => {
@@ -147,6 +165,7 @@ export const App: React.FC = () => {
       if (gate) return;
 
       getVersion().then((v) => setAppVersion(v)).catch(() => {});
+      api.p2pGetState().then(setP2pSnapshot).catch(() => {});
 
       const [store, st] = await Promise.all([
         api.getPublicStore(),
@@ -174,6 +193,10 @@ export const App: React.FC = () => {
 
       unlistenOpenSettings = await listen("open-settings-danger", () => {
         setShowSettings(true);
+      });
+
+      unlistenP2p = await listen<P2pSnapshot>("p2p-updated", (ev) => {
+        setP2pSnapshot(ev.payload);
       });
 
       unlistenPopoutClosed = await listen<string>("note-popout-closed", (ev) => {
@@ -228,6 +251,7 @@ export const App: React.FC = () => {
       if (unlistenPopoutClosed) unlistenPopoutClosed();
       if (unlistenVaultUnlocked) unlistenVaultUnlocked();
       if (unlistenOpenSettings) unlistenOpenSettings();
+      if (unlistenP2p) unlistenP2p();
       if (unlistenCloseReq) unlistenCloseReq();
     };
   }, [flashBanner, loadVaultSession, popoutParams]);
@@ -741,6 +765,24 @@ export const App: React.FC = () => {
         <div className="dock-tools">
           <button
             className="icon-btn"
+            title={t.p2pTip}
+            style={{
+              color:
+                p2pSnapshot.status === "connected"
+                  ? "#10b981"
+                  : p2pSnapshot.status === "hosting"
+                  ? "var(--accent)"
+                  : undefined,
+            }}
+            onClick={() => {
+              api.p2pGetState().then(setP2pSnapshot).catch(() => {});
+              setShowShare(true);
+            }}
+          >
+            <Radio size={16} />
+          </button>
+          <button
+            className="icon-btn"
             title={t.newChecklist}
             onClick={() => addNote(true)}
           >
@@ -869,6 +911,24 @@ export const App: React.FC = () => {
               setPublicNotes(store.notes);
             }
           }}
+        />
+      )}
+
+      {showShare && (
+        <ShareModal
+          lang={preferences.language}
+          snapshot={p2pSnapshot}
+          publicNotes={publicNotes}
+          vaultStatus={vaultStatus}
+          vaultManifest={vaultManifest}
+          onSnapshotUpdate={setP2pSnapshot}
+          onPublicNotesUpdated={(notes) => setPublicNotes(notes)}
+          onVaultManifestUpdated={(manifest) => setVaultManifest(manifest)}
+          onRequestUnlockVault={() => {
+            setShowShare(false);
+            setShowQuickUnlock(true);
+          }}
+          onClose={() => setShowShare(false)}
         />
       )}
     </div>

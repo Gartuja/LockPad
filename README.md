@@ -22,6 +22,10 @@
 - **Protected Vault Folder & Executable Deletion Lock**:
   - Active vault folders (`vault/`) are marked hidden/system with Windows NTFS `(DE)` deny permissions and a locked `.lockpad.guard` file handle while running.
   - The LockPad executable is also protected against accidental/unauthorized deletion or moving to the Recycle Bin until authenticated with your vault passphrase or 24-character recovery key.
+- **End-to-End Encrypted P2P Sharing & Chat**:
+  - Connect two LockPad computers over LAN, VPN (Tailscale, ZeroTier, Radmin), or direct IP:Port with automatic LAN beacon discovery and a 6-character Pairing PIN.
+  - Ephemeral **X25519** key exchange + **SHA-256** transcript binding + **6-digit SAS** fingerprint verification + **XChaCha20-Poly1305** encrypted packets with monotonic sequence AAD.
+  - Real-time RAM-only **encrypted chat**, plus chunked encrypted transfer of **normal notes, secret vault notes, vault files, and local files**. Recipients choose on arrival whether to save into a **Normal Note**, stream directly **RAM-to-Vault** (`XChaCha20-Poly1305`), or export to a folder.
 - **System Tray & Safe Exit**:
   - Minimize sends LockPad to the system tray (notification area).
   - Closing the main window prompts for confirmation before exiting and locks the vault.

@@ -1,4 +1,5 @@
 use crate::models::{AppPreferences, PublicStore, StickyNote, VaultManifest, VaultStatus};
+use crate::p2p::{P2pManager, P2pSnapshot};
 use crate::updater::{self, UpdateCheckResult};
 use crate::vault::VaultManager;
 use std::collections::HashSet;
@@ -8,7 +9,8 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use zeroize::Zeroizing;
 
 struct AppRuntime {
-    vault: VaultManager,
+    vault: Arc<VaultManager>,
+    p2p: Arc<P2pManager>,
     auto_lock_seconds: AtomicU64,
     screen_protect_pref: AtomicBool,
     uninstall_gate_mode: bool,
@@ -742,6 +744,97 @@ fn remove_vault_note_attachment(
 }
 
 #[tauri::command]
+fn p2p_get_state(state: State<Arc<AppRuntime>>) -> P2pSnapshot {
+    state.p2p.snapshot()
+}
+
+#[tauri::command]
+fn p2p_start_host(
+    device_name: Option<String>,
+    preferred_port: Option<u16>,
+    state: State<Arc<AppRuntime>>,
+) -> Result<P2pSnapshot, String> {
+    state.p2p.start_host(device_name, preferred_port)
+}
+
+#[tauri::command]
+fn p2p_connect(
+    host: String,
+    port: u16,
+    pairing_code: String,
+    device_name: Option<String>,
+    state: State<Arc<AppRuntime>>,
+) -> Result<P2pSnapshot, String> {
+    state
+        .p2p
+        .connect_to_peer(host, port, pairing_code, device_name)
+}
+
+#[tauri::command]
+fn p2p_disconnect(clear_history: bool, state: State<Arc<AppRuntime>>) -> P2pSnapshot {
+    state.p2p.stop_session(clear_history);
+    state.p2p.snapshot()
+}
+
+#[tauri::command]
+fn p2p_send_chat(text: String, state: State<Arc<AppRuntime>>) -> Result<P2pSnapshot, String> {
+    state.p2p.send_chat(text)
+}
+
+#[tauri::command]
+fn p2p_send_note(
+    note: StickyNote,
+    from_vault: bool,
+    state: State<Arc<AppRuntime>>,
+) -> Result<P2pSnapshot, String> {
+    if from_vault {
+        let unlocked = state.vault.status().map(|s| s.unlocked).unwrap_or(false);
+        if !unlocked {
+            return Err("Cofre bloqueado.".to_string());
+        }
+    }
+    state.p2p.send_note(note, from_vault)
+}
+
+#[tauri::command]
+fn p2p_send_files(paths: Vec<String>, state: State<Arc<AppRuntime>>) -> Result<P2pSnapshot, String> {
+    state.p2p.send_local_files(paths)
+}
+
+#[tauri::command]
+fn p2p_send_vault_file(
+    file_id: String,
+    state: State<Arc<AppRuntime>>,
+) -> Result<P2pSnapshot, String> {
+    state.p2p.send_vault_file(file_id)
+}
+
+#[tauri::command]
+fn p2p_save_to_public(
+    transfer_id: String,
+    state: State<Arc<AppRuntime>>,
+) -> Result<Vec<StickyNote>, String> {
+    state.p2p.save_incoming_to_public(&transfer_id)
+}
+
+#[tauri::command]
+fn p2p_save_to_vault(
+    transfer_id: String,
+    state: State<Arc<AppRuntime>>,
+) -> Result<VaultManifest, String> {
+    state.p2p.save_incoming_to_vault(&transfer_id)
+}
+
+#[tauri::command]
+fn p2p_export_file(
+    transfer_id: String,
+    dest_dir: String,
+    state: State<Arc<AppRuntime>>,
+) -> Result<String, String> {
+    state.p2p.export_incoming_to_dir(&transfer_id, &dest_dir)
+}
+
+#[tauri::command]
 fn verify_and_destroy_vault(
     app: AppHandle,
     passphrase: String,
@@ -1085,8 +1178,15 @@ pub fn run() {
                 .path()
                 .app_local_data_dir()
                 .map_err(|e| format!("Failed to resolve local data dir: {e}"))?;
-            let vault = VaultManager::new(data_dir.clone())
-                .map_err(|e| format!("Failed to initialize vault: {e}"))?;
+            let vault = Arc::new(
+                VaultManager::new(data_dir.clone())
+                    .map_err(|e| format!("Failed to initialize vault: {e}"))?,
+            );
+            let p2p = P2pManager::new(vault.clone());
+            p2p.set_app_handle(app.handle().clone());
+            if !uninstall_gate_mode {
+                p2p.ensure_lan_discovery();
+            }
 
             let prefs = VaultManager::load_public_store(&data_dir)
                 .map(|s| s.preferences)
@@ -1094,6 +1194,7 @@ pub fn run() {
 
             let runtime = Arc::new(AppRuntime {
                 vault,
+                p2p,
                 auto_lock_seconds: AtomicU64::new(prefs.auto_lock_seconds),
                 screen_protect_pref: AtomicBool::new(prefs.screen_protect),
                 uninstall_gate_mode,
@@ -1289,6 +1390,17 @@ pub fn run() {
             export_public_attachment,
             attach_vault_note_files,
             remove_vault_note_attachment,
+            p2p_get_state,
+            p2p_start_host,
+            p2p_connect,
+            p2p_disconnect,
+            p2p_send_chat,
+            p2p_send_note,
+            p2p_send_files,
+            p2p_send_vault_file,
+            p2p_save_to_public,
+            p2p_save_to_vault,
+            p2p_export_file,
             check_for_updates,
             install_github_update,
         ])

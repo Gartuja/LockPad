@@ -1,6 +1,7 @@
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import type {
   AppPreferences,
+  P2pSnapshot,
   PublicStore,
   StickyNote,
   UpdateCheckResult,
@@ -118,6 +119,36 @@ export const api = {
       noteId,
       attachmentId,
     }),
+  p2pGetState: () => invoke<P2pSnapshot>("p2p_get_state"),
+  p2pStartHost: (deviceName?: string, preferredPort?: number) =>
+    invoke<P2pSnapshot>("p2p_start_host", { deviceName, preferredPort }),
+  p2pConnect: (
+    host: string,
+    port: number,
+    pairingCode: string,
+    deviceName?: string
+  ) =>
+    invoke<P2pSnapshot>("p2p_connect", {
+      host,
+      port,
+      pairingCode,
+      deviceName,
+    }),
+  p2pDisconnect: (clearHistory: boolean) =>
+    invoke<P2pSnapshot>("p2p_disconnect", { clearHistory }),
+  p2pSendChat: (text: string) => invoke<P2pSnapshot>("p2p_send_chat", { text }),
+  p2pSendNote: (note: StickyNote, fromVault: boolean) =>
+    invoke<P2pSnapshot>("p2p_send_note", { note, fromVault }),
+  p2pSendFiles: (paths: string[]) =>
+    invoke<P2pSnapshot>("p2p_send_files", { paths }),
+  p2pSendVaultFile: (fileId: string) =>
+    invoke<P2pSnapshot>("p2p_send_vault_file", { fileId }),
+  p2pSaveToPublic: (transferId: string) =>
+    invoke<StickyNote[]>("p2p_save_to_public", { transferId }),
+  p2pSaveToVault: (transferId: string) =>
+    invoke<VaultManifest>("p2p_save_to_vault", { transferId }),
+  p2pExportFile: (transferId: string, destDir: string) =>
+    invoke<string>("p2p_export_file", { transferId, destDir }),
   checkForUpdates: () => invoke<UpdateCheckResult>("check_for_updates"),
   installGithubUpdate: (downloadUrl: string) =>
     invoke<string>("install_github_update", { downloadUrl }),

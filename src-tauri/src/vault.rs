@@ -5,8 +5,8 @@ use crate::crypto::{
     POLY1305_TAG_LEN,
 };
 use crate::models::{
-    AppPreferences, NoteAttachment, PublicStore, StickyNote, VaultFile, VaultFolder,
-    VaultManifest, VaultMeta, VaultStatus,
+    AppPreferences, ChecklistItem, NoteAttachment, PublicStore, StickyNote, VaultFile,
+    VaultFolder, VaultManifest, VaultMeta, VaultStatus,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use chrono::Utc;
@@ -1521,6 +1521,156 @@ impl VaultManager {
         guard.last_activity = Instant::now();
         Ok(updated)
     }
+
+    pub fn get_file_meta(&self, file_id: &str) -> Result<VaultFile, String> {
+        let guard = self.inner.lock().map_err(|_| "Lock poisoned".to_string())?;
+        let manifest = guard
+            .manifest
+            .as_ref()
+            .ok_or_else(|| "Cofre bloqueado.".to_string())?;
+        manifest
+            .files
+            .iter()
+            .chain(manifest.note_blobs.iter())
+            .find(|f| f.id == file_id)
+            .cloned()
+            .ok_or_else(|| "Arquivo não encontrado no cofre.".to_string())
+    }
+
+    pub fn public_file_path(&self, stored_name: &str) -> Result<PathBuf, String> {
+        let guard = self.inner.lock().map_err(|_| "Lock poisoned".to_string())?;
+        Ok(Self::public_media_dir(&guard.data_dir).join(sanitize_filename(stored_name)))
+    }
+
+    /// Saves a received note (and/or its binary attachments) directly from RAM into the encrypted vault.
+    pub fn import_p2p_note_to_vault(
+        &self,
+        title: String,
+        content: String,
+        color: String,
+        is_checklist: bool,
+        checklist: Vec<ChecklistItem>,
+        attachments: Vec<(String, String, Zeroizing<Vec<u8>>)>,
+    ) -> Result<VaultManifest, String> {
+        let (data_dir, dek) = {
+            let guard = self.inner.lock().map_err(|_| "Lock poisoned".to_string())?;
+            let dek = guard
+                .dek
+                .as_ref()
+                .ok_or_else(|| "Cofre bloqueado.".to_string())?
+                .clone();
+            (guard.data_dir.clone(), dek)
+        };
+
+        let mut new_blobs: Vec<VaultFile> = Vec::new();
+        let mut new_atts: Vec<NoteAttachment> = Vec::new();
+        for (name, mime_type, bytes) in attachments {
+            let vf = Self::encrypt_stream_to_blob(
+                &data_dir,
+                &dek,
+                bytes.as_slice(),
+                name,
+                mime_type,
+                None,
+            )?;
+            new_atts.push(NoteAttachment {
+                id: vf.id.clone(),
+                name: vf.name.clone(),
+                mime_type: vf.mime_type.clone(),
+                kind: vf.kind.clone(),
+                size_bytes: vf.size_bytes,
+                stored_name: vf.id.clone(),
+            });
+            new_blobs.push(vf);
+        }
+
+        let now = Utc::now().to_rfc3339();
+        let note = StickyNote {
+            id: Uuid::new_v4().to_string(),
+            title,
+            content,
+            color,
+            background_image: None,
+            font_size: None,
+            font_family: None,
+            attachments: new_atts,
+            desktop_widget: false,
+            is_checklist,
+            checklist,
+            pinned: false,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+
+        let mut guard = self.inner.lock().map_err(|_| "Lock poisoned".to_string())?;
+        let manifest = guard
+            .manifest
+            .as_mut()
+            .ok_or_else(|| "Cofre bloqueado.".to_string())?;
+        manifest.notes.insert(0, note);
+        manifest.note_blobs.extend(new_blobs);
+        let updated = manifest.clone();
+        Self::save_manifest(&data_dir, &dek, &updated)?;
+        guard.last_activity = Instant::now();
+        Ok(updated)
+    }
+
+    /// Saves a received note (and/or its binary attachments) as a normal (public) sticky note.
+    pub fn import_p2p_note_to_public(
+        &self,
+        title: String,
+        content: String,
+        color: String,
+        is_checklist: bool,
+        checklist: Vec<ChecklistItem>,
+        attachments: Vec<(String, String, Zeroizing<Vec<u8>>)>,
+    ) -> Result<Vec<StickyNote>, String> {
+        let guard = self.inner.lock().map_err(|_| "Lock poisoned".to_string())?;
+        let media_dir = Self::public_media_dir(&guard.data_dir);
+        fs::create_dir_all(&media_dir).map_err(|e| format!("Create media dir failed: {e}"))?;
+        let mut store = Self::load_public_store(&guard.data_dir)?;
+
+        let mut new_atts: Vec<NoteAttachment> = Vec::new();
+        for (name, mime_type, bytes) in attachments {
+            let safe = sanitize_filename(&name);
+            let id = Uuid::new_v4().to_string();
+            let stored_name = format!("{id}_{safe}");
+            let dest = media_dir.join(&stored_name);
+            fs::write(&dest, bytes.as_slice())
+                .map_err(|e| format!("Falha ao gravar anexo recebido: {e}"))?;
+            let size_bytes = bytes.len() as u64;
+            let kind = classify_mime(&mime_type, &name);
+            new_atts.push(NoteAttachment {
+                id,
+                name,
+                mime_type,
+                kind,
+                size_bytes,
+                stored_name,
+            });
+        }
+
+        let now = Utc::now().to_rfc3339();
+        let note = StickyNote {
+            id: Uuid::new_v4().to_string(),
+            title,
+            content,
+            color,
+            background_image: None,
+            font_size: None,
+            font_family: None,
+            attachments: new_atts,
+            desktop_widget: false,
+            is_checklist,
+            checklist,
+            pinned: false,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        store.notes.insert(0, note);
+        Self::save_public_store(&guard.data_dir, &store)?;
+        Ok(store.notes)
+    }
 }
 
 fn default_public_welcome(lang: &str) -> (String, String) {
@@ -1742,7 +1892,7 @@ pub fn sanitize_filename(name: &str) -> String {
     cleaned
 }
 
-fn classify_mime(mime: &str, name: &str) -> String {
+pub fn classify_mime(mime: &str, name: &str) -> String {
     let lower_mime = mime.to_lowercase();
     let lower_name = name.to_lowercase();
     if lower_mime.starts_with("image/") {
