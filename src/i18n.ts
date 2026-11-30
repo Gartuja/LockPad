@@ -212,6 +212,20 @@ const pt = {
   p2pSentTag: "Enviado",
   p2pReceiving: "Recebendo criptografado...",
   p2pNoTransfers: "Nenhum arquivo ou nota transferido nesta sessão.",
+  p2pOnlineModeTab: "Internet (Sem IP)",
+  p2pLanModeTab: "Rede Local / VPN",
+  p2pRoomCodeLabel: "Código da Sala",
+  p2pCopyRoomCode: "Copiar Código",
+  p2pRoomCodeCopied: "Código copiado!",
+  p2pJoinRoomLabel: "Digite o Código da Sala do outro computador",
+  p2pRoomPlaceholder: "Ex: LP-ABCD-EFGH",
+  p2pStartOnlineHost: "Abrir Sala na Internet",
+  p2pWaitingOnlinePeer: "Aguardando alguém entrar na sala pela internet...",
+  p2pDockWaiting: "Aguardando conexão",
+  p2pDockConnecting: "Conectando sala...",
+  p2pDockOpenChat: "Abrir Chat",
+  p2pChatSendFile: "Arquivo",
+  p2pChatSendNote: "Nota",
 };
 
 export type I18nStrings = typeof pt;
@@ -416,6 +430,20 @@ const en: I18nStrings = {
   p2pSentTag: "Sent",
   p2pReceiving: "Receiving encrypted...",
   p2pNoTransfers: "No files or notes transferred in this session.",
+  p2pOnlineModeTab: "Internet (No IP)",
+  p2pLanModeTab: "Local Network / VPN",
+  p2pRoomCodeLabel: "Room Code",
+  p2pCopyRoomCode: "Copy Code",
+  p2pRoomCodeCopied: "Code copied!",
+  p2pJoinRoomLabel: "Enter the other computer's Room Code",
+  p2pRoomPlaceholder: "e.g. LP-ABCD-EFGH",
+  p2pStartOnlineHost: "Open Internet Room",
+  p2pWaitingOnlinePeer: "Waiting for peer to join room over internet...",
+  p2pDockWaiting: "Waiting for connection",
+  p2pDockConnecting: "Connecting room...",
+  p2pDockOpenChat: "Open Chat",
+  p2pChatSendFile: "File",
+  p2pChatSendNote: "Note",
 };
 
 const es: I18nStrings = {
@@ -618,6 +646,20 @@ const es: I18nStrings = {
   p2pSentTag: "Enviado",
   p2pReceiving: "Recibiendo cifrado...",
   p2pNoTransfers: "No hay archivos ni notas transferidos en esta sesión.",
+  p2pOnlineModeTab: "Internet (Sin IP)",
+  p2pLanModeTab: "Red Local / VPN",
+  p2pRoomCodeLabel: "Código de Sala",
+  p2pCopyRoomCode: "Copiar Código",
+  p2pRoomCodeCopied: "¡Código copiado!",
+  p2pJoinRoomLabel: "Ingresa el Código de Sala de la otra computadora",
+  p2pRoomPlaceholder: "Ej: LP-ABCD-EFGH",
+  p2pStartOnlineHost: "Abrir Sala en Internet",
+  p2pWaitingOnlinePeer: "Esperando que alguien se una por internet...",
+  p2pDockWaiting: "Esperando conexión",
+  p2pDockConnecting: "Conectando sala...",
+  p2pDockOpenChat: "Abrir Chat",
+  p2pChatSendFile: "Archivo",
+  p2pChatSendNote: "Nota",
 };
 
 const DICT: Record<Language, I18nStrings> = { pt, en, es };

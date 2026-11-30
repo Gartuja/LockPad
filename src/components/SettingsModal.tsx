@@ -69,11 +69,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         setBusy(true);
         const msg = await api.installGithubUpdate(res.download_url);
         setSuccess(msg);
+      } else {
+        setError(
+          `${t.newVersionFound} (v${res.latest_version}) — ${res.release_url}`
+        );
       }
     } catch (err) {
       setError(String(err));
     } finally {
       setCheckingUpdate(false);
+      setBusy(false);
     }
   };
 

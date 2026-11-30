@@ -121,6 +121,7 @@ export const NoteCard: React.FC<NoteCardProps> = ({
     strikeThrough: false,
     underline: false,
   });
+  const [focusedChecklistIdx, setFocusedChecklistIdx] = useState<number>(0);
   const [fontMenuPos, setFontMenuPos] = useState<{ top: number; left: number }>({
     top: 40,
     left: 40,
@@ -231,6 +232,25 @@ export const NoteCard: React.FC<NoteCardProps> = ({
   };
 
   const applyFormat = (cmd: FormatCmd) => {
+    if (note.is_checklist) {
+      if (note.checklist.length === 0) return;
+      const idx = Math.min(Math.max(0, focusedChecklistIdx), note.checklist.length - 1);
+      const cur = note.checklist[idx];
+      const next = [...note.checklist];
+      next[idx] = {
+        ...cur,
+        bold: cmd === "bold" ? !cur.bold : cur.bold,
+        italic: cmd === "italic" ? !cur.italic : cur.italic,
+        strike: cmd === "strikeThrough" ? !cur.strike : cur.strike,
+        underline: cmd === "underline" ? !cur.underline : cur.underline,
+      };
+      onChange({
+        ...note,
+        checklist: next,
+        updated_at: new Date().toISOString(),
+      });
+      return;
+    }
     const el = editorRef.current;
     if (!el) return;
     if (document.activeElement !== el) {
@@ -239,6 +259,16 @@ export const NoteCard: React.FC<NoteCardProps> = ({
     toggleEditorFormat(el, cmd);
     commitEditorHtml(el.innerHTML, el.innerText ?? "");
     refreshActiveFormats();
+  };
+
+  const curChecklistItem = note.is_checklist
+    ? note.checklist[Math.min(Math.max(0, focusedChecklistIdx), Math.max(0, note.checklist.length - 1))]
+    : undefined;
+  const fmtActive = {
+    bold: note.is_checklist ? !!curChecklistItem?.bold : activeFormats.bold,
+    italic: note.is_checklist ? !!curChecklistItem?.italic : activeFormats.italic,
+    strikeThrough: note.is_checklist ? !!curChecklistItem?.strike : activeFormats.strikeThrough,
+    underline: note.is_checklist ? !!curChecklistItem?.underline : activeFormats.underline,
   };
 
   const toggleChecklistMode = () => {
@@ -487,9 +517,22 @@ export const NoteCard: React.FC<NoteCardProps> = ({
               </button>
               <input
                 className={`checklist-input ${item.checked ? "checked" : ""}`}
-                style={{ fontSize: activeFontSize, fontFamily: activeFontCss }}
+                style={{
+                  fontSize: activeFontSize,
+                  fontFamily: activeFontCss,
+                  fontWeight: item.bold ? 700 : 400,
+                  fontStyle: item.italic ? "italic" : "normal",
+                  textDecoration:
+                    [
+                      item.underline ? "underline" : "",
+                      item.checked || item.strike ? "line-through" : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" ") || "none",
+                }}
                 placeholder={t.checklistItemPlaceholder}
                 value={item.text}
+                onFocus={() => setFocusedChecklistIdx(idx)}
                 onChange={(e) => {
                   const next = [...note.checklist];
                   next[idx] = { ...item, text: e.target.value };
@@ -739,52 +782,48 @@ export const NoteCard: React.FC<NoteCardProps> = ({
 
       <div className="note-toolbar">
         <div className="note-toolbar-group">
-          {!note.is_checklist && (
-            <>
-              <button
-                className={`mini-btn ${activeFormats.bold ? "active" : ""}`}
-                title={t.bold}
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  applyFormat("bold");
-                }}
-              >
-                <strong>B</strong>
-              </button>
-              <button
-                className={`mini-btn ${activeFormats.italic ? "active" : ""}`}
-                title={t.italic}
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  applyFormat("italic");
-                }}
-              >
-                <em>I</em>
-              </button>
-              <button
-                className={`mini-btn ${activeFormats.strikeThrough ? "active" : ""}`}
-                title={t.strike}
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  applyFormat("strikeThrough");
-                }}
-              >
-                <s>S</s>
-              </button>
-              <button
-                className={`mini-btn ${activeFormats.underline ? "active" : ""}`}
-                title={t.underline}
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  applyFormat("underline");
-                }}
-              >
-                <u>U</u>
-              </button>
-            </>
-          )}
           <button
-            className="mini-btn"
+            className={`mini-btn ${fmtActive.bold ? "active" : ""}`}
+            title={t.bold}
+            onMouseDown={(e) => {
+              e.preventDefault();
+              applyFormat("bold");
+            }}
+          >
+            <strong>B</strong>
+          </button>
+          <button
+            className={`mini-btn ${fmtActive.italic ? "active" : ""}`}
+            title={t.italic}
+            onMouseDown={(e) => {
+              e.preventDefault();
+              applyFormat("italic");
+            }}
+          >
+            <em>I</em>
+          </button>
+          <button
+            className={`mini-btn ${fmtActive.strikeThrough ? "active" : ""}`}
+            title={t.strike}
+            onMouseDown={(e) => {
+              e.preventDefault();
+              applyFormat("strikeThrough");
+            }}
+          >
+            <s>S</s>
+          </button>
+          <button
+            className={`mini-btn ${fmtActive.underline ? "active" : ""}`}
+            title={t.underline}
+            onMouseDown={(e) => {
+              e.preventDefault();
+              applyFormat("underline");
+            }}
+          >
+            <u>U</u>
+          </button>
+          <button
+            className={`mini-btn ${note.is_checklist ? "active" : ""}`}
             title={t.toggleChecklist}
             onClick={toggleChecklistMode}
           >
@@ -792,7 +831,7 @@ export const NoteCard: React.FC<NoteCardProps> = ({
           </button>
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+        <div className="note-toolbar-group">
           <div className="palette-wrap">
             {fontSizeOpen && (
               <div

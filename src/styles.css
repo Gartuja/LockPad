@@ -579,21 +579,23 @@ body,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding-top: 6px;
+  flex-wrap: wrap;
+  padding-top: 8px;
   border-top: 1px solid var(--card-border);
-  gap: 6px;
+  gap: 6px 8px;
 }
 
 .note-toolbar-group {
   display: flex;
   align-items: center;
-  gap: 3px;
+  flex-wrap: wrap;
+  gap: 5px;
 }
 
 .mini-btn {
-  height: 26px;
-  min-width: 26px;
-  padding: 0 6px;
+  height: 28px;
+  min-width: 28px;
+  padding: 0 7px;
   border-radius: 7px;
   border: none;
   background: transparent;
@@ -1079,4 +1081,66 @@ body,
   opacity: 0.78;
   margin-bottom: 2px;
   font-weight: 700;
+}
+
+.p2p-status-pill {
+  position: relative;
+  z-index: 4;
+  margin: 0 12px 6px;
+  padding: 7px 10px 7px 12px;
+  border-radius: 12px;
+  background: var(--shell-bg);
+  border: 1px solid rgba(99, 140, 255, 0.45);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  cursor: pointer;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.25);
+}
+
+.p2p-status-pill:hover {
+  border-color: var(--accent);
+}
+
+.p2p-status-pill.connected {
+  border-color: rgba(16, 185, 129, 0.55);
+  background: rgba(16, 185, 129, 0.14);
+}
+
+.p2p-status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--accent);
+  flex-shrink: 0;
+  animation: p2p-pulse 1.6s ease-in-out infinite;
+}
+
+.p2p-status-pill.connected .p2p-status-dot {
+  background: #10b981;
+  animation: none;
+}
+
+.p2p-status-text {
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.p2p-status-action {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.22);
+  color: #34d399;
+}
+
+@keyframes p2p-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.85); }
 }

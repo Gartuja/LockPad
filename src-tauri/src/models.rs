@@ -5,6 +5,14 @@ pub struct ChecklistItem {
     pub id: String,
     pub text: String,
     pub checked: bool,
+    #[serde(default)]
+    pub bold: bool,
+    #[serde(default)]
+    pub italic: bool,
+    #[serde(default)]
+    pub strike: bool,
+    #[serde(default)]
+    pub underline: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

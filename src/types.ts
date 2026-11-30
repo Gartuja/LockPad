@@ -2,6 +2,10 @@ export interface ChecklistItem {
   id: string;
   text: string;
   checked: boolean;
+  bold?: boolean;
+  italic?: boolean;
+  strike?: boolean;
+  underline?: boolean;
 }
 
 export type NoteColor =
@@ -152,6 +156,7 @@ export interface DiscoveredPeer {
 
 export interface P2pSnapshot {
   status: "idle" | "hosting" | "connecting" | "connected";
+  mode: "online" | "lan";
   device_name: string;
   port: number;
   local_ips: string[];
@@ -162,4 +167,10 @@ export interface P2pSnapshot {
   discovered_peers: DiscoveredPeer[];
   messages: P2pChatMessage[];
   transfers: P2pTransferItem[];
+}
+
+export interface SignalPollResult {
+  id: string;
+  role: string;
+  payload_json: string;
 }

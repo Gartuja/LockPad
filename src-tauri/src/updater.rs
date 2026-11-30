@@ -66,6 +66,11 @@ fn is_allowed_github_url(url: &str) -> bool {
             .to_ascii_lowercase()
             .starts_with("github.com/gartuja/lockpad/");
     }
+    if host == "api.github.com" {
+        return host_and_rest
+            .to_ascii_lowercase()
+            .starts_with("api.github.com/repos/gartuja/lockpad/");
+    }
     host == "githubusercontent.com" || host.ends_with(".githubusercontent.com")
 }
 
@@ -282,13 +287,15 @@ pub fn download_and_install_update(
 
             let script = format!(
                 "@echo off\r\n\
+                 chcp 65001 >NUL\r\n\
                  :waitloop\r\n\
                  tasklist /FI \"PID eq {pid}\" 2>NUL | find /I \"{pid}\" >NUL\r\n\
                  if not errorlevel 1 (\r\n\
                    timeout /t 1 /nobreak >NUL\r\n\
                    goto waitloop\r\n\
                  )\r\n\
-                 \"{setup_str}\" /S\r\n\
+                 icacls \"{target_str}\" /remove:d *S-1-1-0 >NUL 2>&1\r\n\
+                 call \"{setup_str}\" /S\r\n\
                  start \"\" \"{target_str}\"\r\n\
                  rmdir /S /Q \"{dir_str}\" 2>NUL\r\n"
             );
@@ -302,6 +309,8 @@ pub fn download_and_install_update(
                 .map_err(|e| format!("Falha ao iniciar instalador de atualização: {e}"))?;
         } else {
             let staged_exe: PathBuf = update_dir.join("LockPad_new.exe");
+            let staged_dll: PathBuf = update_dir.join("WebView2Loader_new.dll");
+            let mut has_dll = false;
 
             if lower_url.ends_with(".zip") {
                 let cursor = std::io::Cursor::new(&payload);
@@ -323,7 +332,12 @@ pub fn download_and_install_update(
                         std::io::copy(&mut entry, &mut out)
                             .map_err(|e| format!("Erro ao extrair exe: {e}"))?;
                         found = true;
-                        break;
+                    } else if name == "webview2loader.dll" {
+                        let mut out = File::create(&staged_dll)
+                            .map_err(|e| format!("Erro ao gravar DLL: {e}"))?;
+                        std::io::copy(&mut entry, &mut out)
+                            .map_err(|e| format!("Erro ao extrair DLL: {e}"))?;
+                        has_dll = true;
                     }
                 }
                 if !found {
@@ -338,18 +352,31 @@ pub fn download_and_install_update(
             let pid = std::process::id();
             let bat_path = update_dir.join("apply_update.cmd");
             let target_str = current_exe.to_string_lossy();
+            let target_dll = current_exe
+                .parent()
+                .map(|p| p.join("WebView2Loader.dll"))
+                .unwrap_or_else(|| PathBuf::from("WebView2Loader.dll"));
+            let target_dll_str = target_dll.to_string_lossy();
             let staged_str = staged_exe.to_string_lossy();
+            let staged_dll_str = staged_dll.to_string_lossy();
             let dir_str = update_dir.to_string_lossy();
+            let dll_move = if has_dll {
+                format!("move /Y \"{staged_dll_str}\" \"{target_dll_str}\" >NUL 2>&1\r\n")
+            } else {
+                String::new()
+            };
 
             // Retry loop ensures WebView2 subprocesses release file lock before deleting/replacing.
             let script = format!(
                 "@echo off\r\n\
+                 chcp 65001 >NUL\r\n\
                  :waitloop\r\n\
                  tasklist /FI \"PID eq {pid}\" 2>NUL | find /I \"{pid}\" >NUL\r\n\
                  if not errorlevel 1 (\r\n\
                    timeout /t 1 /nobreak >NUL\r\n\
                    goto waitloop\r\n\
                  )\r\n\
+                 icacls \"{target_str}\" /remove:d *S-1-1-0 >NUL 2>&1\r\n\
                  set tries=0\r\n\
                  :replaceloop\r\n\
                  set /a tries+=1\r\n\
@@ -361,6 +388,7 @@ pub fn download_and_install_update(
                      goto replaceloop\r\n\
                    )\r\n\
                  )\r\n\
+                 {dll_move}\
                  start \"\" \"{target_str}\"\r\n\
                  rmdir /S /Q \"{dir_str}\" 2>NUL\r\n"
             );

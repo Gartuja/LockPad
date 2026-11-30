@@ -1,6 +1,7 @@
 use crate::crypto::{decrypt_aead, encrypt_aead, random_bytes, CHUNK_SIZE};
 use crate::models::{ChecklistItem, StickyNote, VaultManifest};
 use crate::vault::{classify_mime, sanitize_filename, VaultManager};
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -21,6 +22,7 @@ use zeroize::Zeroizing;
 pub const P2P_DEFAULT_PORT: u16 = 47382;
 pub const P2P_DISCOVERY_PORT: u16 = 47383;
 const P2P_MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
+const WEBRTC_CHUNK_SIZE: usize = 64 * 1024;
 const P2P_MAX_INCOMING_BYTES: u64 = 512 * 1024 * 1024;
 const PIN_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
@@ -81,6 +83,7 @@ pub struct DiscoveredPeer {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct P2pSnapshot {
     pub status: String, // "idle" | "hosting" | "connecting" | "connected"
+    pub mode: String,   // "online" | "lan"
     pub device_name: String,
     pub port: u16,
     pub local_ips: Vec<String>,
@@ -91,6 +94,35 @@ pub struct P2pSnapshot {
     pub discovered_peers: Vec<DiscoveredPeer>,
     pub messages: Vec<P2pChatMessage>,
     pub transfers: Vec<P2pTransferItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignalPollResult {
+    pub id: String,
+    pub role: String,
+    pub payload_json: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SignalEnvelope {
+    role: String,
+    payload_json: String,
+}
+
+struct WebrtcCryptoSession {
+    i_am_host: bool,
+    my_name: String,
+    room_code: String,
+    my_secret: StaticSecret,
+    my_pub: [u8; 32],
+    my_salt: [u8; 16],
+    peer_name: Option<String>,
+    tx_key: Option<Zeroizing<[u8; 32]>>,
+    rx_key: Option<Zeroizing<[u8; 32]>>,
+    tx_seq: u64,
+    rx_seq: u64,
+    sas: Option<String>,
+    auth_verified: bool,
 }
 
 struct IncomingBlob {
@@ -187,6 +219,7 @@ struct LanBeacon {
 struct P2pInner {
     instance_id: String,
     status: String,
+    mode: String,
     device_name: String,
     port: u16,
     local_ips: Vec<String>,
@@ -203,6 +236,7 @@ struct P2pInner {
     out_tx: Option<Sender<OutCommand>>,
     discovery_stop: Option<Arc<AtomicBool>>,
     app_handle: Option<AppHandle>,
+    webrtc_session: Option<WebrtcCryptoSession>,
 }
 
 pub struct P2pManager {
@@ -333,7 +367,144 @@ fn derive_session_keys(
     }
 }
 
-fn send_hello(stream: &mut TcpStream, pubkey: &[u8; 32], salt: &[u8; 16], name: &str) -> Result<(), String> {
+fn generate_online_room_code() -> String {
+    let bytes = random_bytes::<8>();
+    let mut part1 = String::with_capacity(4);
+    let mut part2 = String::with_capacity(4);
+    for (i, b) in bytes.iter().enumerate() {
+        let ch = PIN_ALPHABET[(*b as usize) % PIN_ALPHABET.len()] as char;
+        if i < 4 {
+            part1.push(ch);
+        } else {
+            part2.push(ch);
+        }
+    }
+    format!("LP-{part1}-{part2}")
+}
+
+fn signal_topic_and_key(room_code: &str) -> Result<(String, Zeroizing<[u8; 32]>), String> {
+    let norm = normalize_pairing_code(room_code);
+    if norm.len() < 6 {
+        return Err("Código da sala inválido.".to_string());
+    }
+    let mut t_hasher = Sha256::new();
+    t_hasher.update(b"LP2P-TOPIC-V1|");
+    t_hasher.update(norm.as_bytes());
+    let t_digest = t_hasher.finalize();
+    let hex_prefix: String = t_digest[..12].iter().map(|b| format!("{b:02x}")).collect();
+
+    let mut k_hasher = Sha256::new();
+    k_hasher.update(b"LP2P-SIG-V1|");
+    k_hasher.update(norm.as_bytes());
+    let k_arr: [u8; 32] = k_hasher.finalize().into();
+
+    Ok((format!("lp2p-{hex_prefix}"), Zeroizing::new(k_arr)))
+}
+
+fn signal_encrypt(room_code: &str, role: &str, payload_json: &str) -> Result<(String, String), String> {
+    let (topic, key) = signal_topic_and_key(room_code)?;
+    let env = SignalEnvelope {
+        role: role.to_string(),
+        payload_json: payload_json.to_string(),
+    };
+    let pt = serde_json::to_vec(&env).map_err(|e| e.to_string())?;
+    let nonce = random_bytes::<24>();
+    let ct = encrypt_aead(&key, &nonce, &pt, topic.as_bytes())?;
+    let mut combined = Vec::with_capacity(24 + ct.len());
+    combined.extend_from_slice(&nonce);
+    combined.extend_from_slice(&ct);
+    Ok((topic, format!("LP2PSIG1:{}", B64.encode(combined))))
+}
+
+fn signal_decrypt(room_code: &str, msg_text: &str) -> Option<SignalEnvelope> {
+    let raw_b64 = msg_text.trim().strip_prefix("LP2PSIG1:")?;
+    let bytes = B64.decode(raw_b64).ok()?;
+    if bytes.len() < 24 + 16 + 2 {
+        return None;
+    }
+    let (topic, key) = signal_topic_and_key(room_code).ok()?;
+    let mut nonce = [0u8; 24];
+    nonce.copy_from_slice(&bytes[..24]);
+    let pt = decrypt_aead(&key, &nonce, &bytes[24..], topic.as_bytes()).ok()?;
+    serde_json::from_slice::<SignalEnvelope>(&pt).ok()
+}
+
+pub fn signal_post(room_code: String, role: String, payload_json: String) -> Result<(), String> {
+    let (topic, wire_msg) = signal_encrypt(&room_code, &role, &payload_json)?;
+    let url = format!("https://ntfy.sh/{topic}");
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let resp = client
+        .post(&url)
+        .header("Title", "LP2P")
+        .body(wire_msg)
+        .send()
+        .map_err(|e| format!("Falha ao enviar sinalização pela internet: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Servidor de sinalização retornou HTTP {}", resp.status()));
+    }
+    Ok(())
+}
+
+pub fn signal_poll(
+    room_code: String,
+    expected_role: String,
+    seen_ids: Vec<String>,
+) -> Result<Option<SignalPollResult>, String> {
+    let (topic, _key) = signal_topic_and_key(&room_code)?;
+    let url = format!("https://ntfy.sh/{topic}/json?poll=1&since=30m");
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let resp = client
+        .get(&url)
+        .send()
+        .map_err(|e| format!("Falha ao consultar sinalização pela internet: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Servidor de sinalização retornou HTTP {}", resp.status()));
+    }
+    let text = resp
+        .text()
+        .map_err(|e| format!("Falha ao ler resposta de sinalização: {e}"))?;
+
+    let mut latest: Option<SignalPollResult> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        if val.get("event").and_then(|v| v.as_str()) != Some("message") {
+            continue;
+        }
+        let Some(id) = val.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()) else {
+            continue;
+        };
+        if seen_ids.contains(&id) {
+            continue;
+        }
+        let Some(msg) = val.get("message").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if let Some(env) = signal_decrypt(&room_code, msg) {
+            if env.role == expected_role {
+                latest = Some(SignalPollResult {
+                    id,
+                    role: env.role,
+                    payload_json: env.payload_json,
+                });
+            }
+        }
+    }
+    Ok(latest)
+}
+
+fn build_hello_bytes(pubkey: &[u8; 32], salt: &[u8; 16], name: &str) -> Vec<u8> {
     let mut name_bytes = name.as_bytes();
     if name_bytes.len() > 64 {
         let mut end = 64;
@@ -349,6 +520,41 @@ fn send_hello(stream: &mut TcpStream, pubkey: &[u8; 32], salt: &[u8; 16], name: 
     buf.extend_from_slice(salt);
     buf.extend_from_slice(&(name_bytes.len() as u16).to_be_bytes());
     buf.extend_from_slice(name_bytes);
+    buf
+}
+
+fn parse_hello_bytes(raw: &[u8]) -> Result<([u8; 32], [u8; 16], String), String> {
+    let hdr_len = 4 + 1 + 32 + 16 + 2;
+    if raw.len() < hdr_len {
+        return Err("Handshake packet truncated.".to_string());
+    }
+    if &raw[0..4] != b"LP2P" || raw[4] != 1 {
+        return Err("Protocolo incompatível.".to_string());
+    }
+    let mut pubkey = [0u8; 32];
+    pubkey.copy_from_slice(&raw[5..37]);
+    let mut salt = [0u8; 16];
+    salt.copy_from_slice(&raw[37..53]);
+    let name_len = u16::from_be_bytes([raw[53], raw[54]]) as usize;
+    if name_len > 64 || raw.len() < hdr_len + name_len {
+        return Err("Nome do peer inválido.".to_string());
+    }
+    let peer_name = String::from_utf8_lossy(&raw[hdr_len..hdr_len + name_len])
+        .trim()
+        .to_string();
+    Ok((
+        pubkey,
+        salt,
+        if peer_name.is_empty() {
+            "Peer".to_string()
+        } else {
+            peer_name
+        },
+    ))
+}
+
+fn send_hello(stream: &mut TcpStream, pubkey: &[u8; 32], salt: &[u8; 16], name: &str) -> Result<(), String> {
+    let buf = build_hello_bytes(pubkey, salt, name);
     stream
         .write_all(&buf)
         .map_err(|e| format!("Handshake send error: {e}"))?;
@@ -389,13 +595,12 @@ fn recv_hello(stream: &mut TcpStream) -> Result<([u8; 32], [u8; 16], String), St
     ))
 }
 
-fn write_encrypted_frame(
-    stream: &mut TcpStream,
+fn build_encrypted_packet(
     key: &[u8; 32],
     seq: &mut u64,
     frame_type: u8,
     body: &[u8],
-) -> Result<(), String> {
+) -> Result<Vec<u8>, String> {
     let mut plaintext = Vec::with_capacity(1 + body.len());
     plaintext.push(frame_type);
     plaintext.extend_from_slice(body);
@@ -412,10 +617,48 @@ fn write_encrypted_frame(
         return Err("Frame exceeds limit".to_string());
     }
 
-    let mut packet = Vec::with_capacity(4 + frame_len);
-    packet.extend_from_slice(&(frame_len as u32).to_be_bytes());
-    packet.extend_from_slice(&nonce);
-    packet.extend_from_slice(&ct);
+    let mut raw = Vec::with_capacity(frame_len);
+    raw.extend_from_slice(&nonce);
+    raw.extend_from_slice(&ct);
+    Ok(raw)
+}
+
+fn open_encrypted_packet(
+    key: &[u8; 32],
+    seq: &mut u64,
+    raw: &[u8],
+) -> Result<(u8, Zeroizing<Vec<u8>>), String> {
+    if raw.len() < 24 + 16 + 1 || raw.len() > P2P_MAX_FRAME_LEN {
+        return Err("Invalid frame length".to_string());
+    }
+    let mut nonce = [0u8; 24];
+    nonce.copy_from_slice(&raw[..24]);
+    let ct = &raw[24..];
+
+    let aad = seq.to_le_bytes();
+    let pt = decrypt_aead(key, &nonce, ct, &aad)?;
+    *seq = seq
+        .checked_add(1)
+        .ok_or_else(|| "Sequence overflow".to_string())?;
+    if pt.is_empty() {
+        return Err("Empty encrypted frame".to_string());
+    }
+    let ftype = pt[0];
+    let body = Zeroizing::new(pt[1..].to_vec());
+    Ok((ftype, body))
+}
+
+fn write_encrypted_frame(
+    stream: &mut TcpStream,
+    key: &[u8; 32],
+    seq: &mut u64,
+    frame_type: u8,
+    body: &[u8],
+) -> Result<(), String> {
+    let raw = build_encrypted_packet(key, seq, frame_type, body)?;
+    let mut packet = Vec::with_capacity(4 + raw.len());
+    packet.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+    packet.extend_from_slice(&raw);
     stream
         .write_all(&packet)
         .map_err(|e| format!("Send error: {e}"))?;
@@ -439,21 +682,7 @@ fn read_encrypted_frame(
     stream
         .read_exact(&mut raw)
         .map_err(|e| format!("Recv body error: {e}"))?;
-    let mut nonce = [0u8; 24];
-    nonce.copy_from_slice(&raw[..24]);
-    let ct = &raw[24..];
-
-    let aad = seq.to_le_bytes();
-    let pt = decrypt_aead(key, &nonce, ct, &aad)?;
-    *seq = seq
-        .checked_add(1)
-        .ok_or_else(|| "Sequence overflow".to_string())?;
-    if pt.is_empty() {
-        return Err("Empty encrypted frame".to_string());
-    }
-    let ftype = pt[0];
-    let body = Zeroizing::new(pt[1..].to_vec());
-    Ok((ftype, body))
+    open_encrypted_packet(key, seq, &raw)
 }
 
 impl P2pManager {
@@ -463,6 +692,7 @@ impl P2pManager {
             inner: Mutex::new(P2pInner {
                 instance_id: Uuid::new_v4().to_string(),
                 status: "idle".to_string(),
+                mode: "online".to_string(),
                 device_name: default_device_name(),
                 port: P2P_DEFAULT_PORT,
                 local_ips: detect_local_ips(),
@@ -479,6 +709,7 @@ impl P2pManager {
                 out_tx: None,
                 discovery_stop: None,
                 app_handle: None,
+                webrtc_session: None,
             }),
         })
     }
@@ -499,6 +730,7 @@ impl P2pManager {
         });
         P2pSnapshot {
             status: g.status.clone(),
+            mode: g.mode.clone(),
             device_name: g.device_name.clone(),
             port: g.port,
             local_ips: g.local_ips.clone(),
@@ -555,7 +787,7 @@ impl P2pManager {
                     if last_bcast.elapsed() >= Duration::from_secs(2) {
                         let beacon_opt = {
                             let g = mgr.inner.lock().unwrap();
-                            if g.status == "hosting" {
+                            if g.status == "hosting" && g.mode == "lan" {
                                 Some(LanBeacon {
                                     app: "lockpad-p2p-v1".to_string(),
                                     id: g.instance_id.clone(),
@@ -619,6 +851,7 @@ impl P2pManager {
                 stop.store(true, Ordering::Relaxed);
             }
             let tx = g.out_tx.take();
+            g.webrtc_session = None;
             g.status = "idle".to_string();
             g.peer_name = None;
             g.sas_code = None;
@@ -666,6 +899,7 @@ impl P2pManager {
             if let Some(n) = device_name.filter(|s| !s.trim().is_empty()) {
                 g.device_name = n.trim().chars().take(32).collect();
             }
+            g.mode = "lan".to_string();
             g.port = actual_port;
             g.local_ips = ips;
             g.pairing_code = code;
@@ -758,6 +992,7 @@ impl P2pManager {
             if let Some(n) = device_name.filter(|s| !s.trim().is_empty()) {
                 g.device_name = n.trim().chars().take(32).collect();
             }
+            g.mode = "lan".to_string();
             g.status = "connecting".to_string();
             g.error = None;
             g.session_stop = Some(stop.clone());
@@ -880,93 +1115,23 @@ impl P2pManager {
             let mut seq = tx_seq;
             while !writer_stop.load(Ordering::Relaxed) {
                 match out_rx.recv_timeout(Duration::from_millis(250)) {
-                    Ok(OutCommand::Chat { id, text, timestamp }) => {
-                        let payload = WireChatPayload { id, text, timestamp };
-                        if let Ok(bytes) = serde_json::to_vec(&payload) {
-                            if write_encrypted_frame(&mut write_stream, &key, &mut seq, FRAME_CHAT_MSG, &bytes).is_err() {
-                                break;
-                            }
-                        }
-                    }
-                    Ok(OutCommand::Note {
-                        transfer_id,
-                        title,
-                        content,
-                        color,
-                        is_checklist,
-                        checklist,
-                        source_is_vault,
-                        attachments,
-                    }) => {
-                        let att_infos: Vec<P2pAttachmentInfo> = attachments
-                            .iter()
-                            .map(|a| P2pAttachmentInfo {
-                                id: a.id.clone(),
-                                name: a.name.clone(),
-                                mime_type: a.mime_type.clone(),
-                                kind: a.kind.clone(),
-                                size_bytes: a.size_bytes,
-                            })
-                            .collect();
-                        let note_offer = WireNoteOfferPayload {
-                            id: transfer_id.clone(),
-                            title,
-                            content,
-                            color,
-                            is_checklist,
-                            checklist,
-                            attachments: att_infos,
-                            source_is_vault,
-                        };
-                        if let Ok(bytes) = serde_json::to_vec(&note_offer) {
-                            if write_encrypted_frame(&mut write_stream, &key, &mut seq, FRAME_NOTE_OFFER, &bytes).is_err() {
-                                break;
-                            }
-                        }
-                        for att in attachments {
-                            if mgr_writer
-                                .stream_attachment(
-                                    &mut write_stream,
-                                    &key,
-                                    &mut seq,
-                                    &transfer_id,
-                                    &att,
-                                    source_is_vault,
-                                    &writer_stop,
-                                )
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        mgr_writer.mark_transfer_done(&transfer_id);
-                    }
-                    Ok(OutCommand::StandaloneFile {
-                        transfer_id,
-                        att,
-                        source_is_vault,
-                    }) => {
-                        let _ = mgr_writer.stream_attachment(
-                            &mut write_stream,
-                            &key,
-                            &mut seq,
-                            &transfer_id,
-                            &att,
-                            source_is_vault,
+                    Ok(cmd) => {
+                        let is_disc = matches!(cmd, OutCommand::Disconnect);
+                        let res = mgr_writer.process_out_command(
+                            cmd,
+                            CHUNK_SIZE,
                             &writer_stop,
+                            &mut |ftype, body| {
+                                write_encrypted_frame(&mut write_stream, &key, &mut seq, ftype, body)
+                            },
                         );
-                        mgr_writer.mark_transfer_done(&transfer_id);
-                    }
-                    Ok(OutCommand::Disconnect) => {
-                        let _ = write_encrypted_frame(
-                            &mut write_stream,
-                            &key,
-                            &mut seq,
-                            FRAME_DISCONNECT,
-                            b"BYE",
-                        );
-                        let _ = write_stream.shutdown(std::net::Shutdown::Both);
-                        break;
+                        if is_disc {
+                            let _ = write_stream.shutdown(std::net::Shutdown::Both);
+                            break;
+                        }
+                        if res.is_err() {
+                            break;
+                        }
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -976,160 +1141,11 @@ impl P2pManager {
 
         while !stop.load(Ordering::Relaxed) {
             match read_encrypted_frame(&mut stream, &rx_key, &mut rx_seq) {
-                Ok((FRAME_CHAT_MSG, body)) => {
-                    if let Ok(msg) = serde_json::from_slice::<WireChatPayload>(&body) {
-                        let mut g = self.inner.lock().unwrap();
-                        g.messages.push(P2pChatMessage {
-                            id: msg.id,
-                            sender: peer_name.clone(),
-                            from_self: false,
-                            text: msg.text,
-                            timestamp: msg.timestamp,
-                        });
-                        drop(g);
-                        self.emit_update();
+                Ok((ftype, body)) => {
+                    if !self.handle_incoming_frame(&peer_name, ftype, &body)? {
+                        break;
                     }
                 }
-                Ok((FRAME_NOTE_OFFER, body)) => {
-                    if let Ok(offer) = serde_json::from_slice::<WireNoteOfferPayload>(&body) {
-                        let total: u64 = offer.attachments.iter().map(|a| a.size_bytes).sum();
-                        let done = offer.attachments.is_empty();
-                        let mut g = self.inner.lock().unwrap();
-                        g.transfers.insert(
-                            0,
-                            P2pTransferItem {
-                                id: offer.id,
-                                direction: "in".to_string(),
-                                kind: "note".to_string(),
-                                title: offer.title,
-                                note_content: offer.content,
-                                color: offer.color,
-                                is_checklist: offer.is_checklist,
-                                checklist: offer.checklist,
-                                attachments: offer.attachments,
-                                size_bytes: total,
-                                bytes_transferred: 0,
-                                done,
-                                source_is_vault: offer.source_is_vault,
-                                saved_to: None,
-                            },
-                        );
-                        drop(g);
-                        self.emit_update();
-                    }
-                }
-                Ok((FRAME_FILE_OFFER, body)) => {
-                    if let Ok(offer) = serde_json::from_slice::<WireFileOfferPayload>(&body) {
-                        if offer.size_bytes > P2P_MAX_INCOMING_BYTES {
-                            continue;
-                        }
-                        let mut g = self.inner.lock().unwrap();
-                        g.incoming_blobs.insert(
-                            offer.id.clone(),
-                            IncomingBlob {
-                                note_transfer_id: offer.note_transfer_id.clone(),
-                                name: offer.name.clone(),
-                                mime_type: offer.mime_type.clone(),
-                                size_bytes: offer.size_bytes,
-                                data: Zeroizing::new(Vec::new()),
-                            },
-                        );
-                        if offer.note_transfer_id == offer.id {
-                            g.transfers.insert(
-                                0,
-                                P2pTransferItem {
-                                    id: offer.id.clone(),
-                                    direction: "in".to_string(),
-                                    kind: "file".to_string(),
-                                    title: offer.name.clone(),
-                                    note_content: String::new(),
-                                    color: if offer.source_is_vault {
-                                        "emerald".to_string()
-                                    } else {
-                                        "indigo".to_string()
-                                    },
-                                    is_checklist: false,
-                                    checklist: vec![],
-                                    attachments: vec![P2pAttachmentInfo {
-                                        id: offer.id,
-                                        name: offer.name,
-                                        mime_type: offer.mime_type,
-                                        kind: offer.kind,
-                                        size_bytes: offer.size_bytes,
-                                    }],
-                                    size_bytes: offer.size_bytes,
-                                    bytes_transferred: 0,
-                                    done: false,
-                                    source_is_vault: offer.source_is_vault,
-                                    saved_to: None,
-                                },
-                            );
-                        }
-                        drop(g);
-                        self.emit_update();
-                    }
-                }
-                Ok((FRAME_FILE_CHUNK, body)) => {
-                    if body.len() >= 2 {
-                        let id_len = u16::from_be_bytes([body[0], body[1]]) as usize;
-                        if body.len() >= 2 + id_len {
-                            let fid = String::from_utf8_lossy(&body[2..2 + id_len]).to_string();
-                            let chunk = &body[2 + id_len..];
-                            let mut emit_now = false;
-                            if let Ok(mut g) = self.inner.lock() {
-                                let mut note_tid: Option<String> = None;
-                                if let Some(blob) = g.incoming_blobs.get_mut(&fid) {
-                                    if (blob.data.len() as u64) + (chunk.len() as u64)
-                                        <= blob.size_bytes.min(P2P_MAX_INCOMING_BYTES)
-                                    {
-                                        blob.data.extend_from_slice(chunk);
-                                        note_tid = Some(blob.note_transfer_id.clone());
-                                    }
-                                }
-                                if let Some(tid) = note_tid {
-                                    if let Some(tr) = g.transfers.iter_mut().find(|t| t.id == tid) {
-                                        tr.bytes_transferred += chunk.len() as u64;
-                                        emit_now = tr.bytes_transferred % (CHUNK_SIZE as u64 * 2)
-                                            < (chunk.len() as u64)
-                                            || tr.bytes_transferred >= tr.size_bytes;
-                                    }
-                                }
-                            }
-                            if emit_now {
-                                self.emit_update();
-                            }
-                        }
-                    }
-                }
-                Ok((FRAME_FILE_END, body)) => {
-                    if let Ok(end) = serde_json::from_slice::<WireFileEndPayload>(&body) {
-                        let mut g = self.inner.lock().unwrap();
-                        if let Some(tid) = g.incoming_blobs.get(&end.id).map(|b| b.note_transfer_id.clone()) {
-                            let all_done = g
-                                .transfers
-                                .iter()
-                                .find(|t| t.id == tid)
-                                .map(|tr| {
-                                    tr.attachments.iter().all(|a| {
-                                        g.incoming_blobs
-                                            .get(&a.id)
-                                            .map(|b| b.data.len() as u64 >= b.size_bytes)
-                                            .unwrap_or(false)
-                                    })
-                                })
-                                .unwrap_or(false);
-                            if let Some(tr) = g.transfers.iter_mut().find(|t| t.id == tid) {
-                                if all_done || tid == end.id {
-                                    tr.done = true;
-                                }
-                            }
-                        }
-                        drop(g);
-                        self.emit_update();
-                    }
-                }
-                Ok((FRAME_DISCONNECT, _)) => break,
-                Ok(_) => continue,
                 Err(err) => {
                     // Timeout from 500ms read poll: keep alive unless stopped
                     if err.contains("TimedOut")
@@ -1148,16 +1164,582 @@ impl P2pManager {
         Ok(())
     }
 
-    fn stream_attachment(
+    fn process_out_command<F>(
         &self,
-        stream: &mut TcpStream,
-        key: &[u8; 32],
-        seq: &mut u64,
+        cmd: OutCommand,
+        chunk_size: usize,
+        stop: &Arc<AtomicBool>,
+        send_frame: &mut F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(u8, &[u8]) -> Result<(), String>,
+    {
+        match cmd {
+            OutCommand::Chat { id, text, timestamp } => {
+                let payload = WireChatPayload { id, text, timestamp };
+                let bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+                send_frame(FRAME_CHAT_MSG, &bytes)?;
+            }
+            OutCommand::Note {
+                transfer_id,
+                title,
+                content,
+                color,
+                is_checklist,
+                checklist,
+                source_is_vault,
+                attachments,
+            } => {
+                let att_infos: Vec<P2pAttachmentInfo> = attachments
+                    .iter()
+                    .map(|a| P2pAttachmentInfo {
+                        id: a.id.clone(),
+                        name: a.name.clone(),
+                        mime_type: a.mime_type.clone(),
+                        kind: a.kind.clone(),
+                        size_bytes: a.size_bytes,
+                    })
+                    .collect();
+                let note_offer = WireNoteOfferPayload {
+                    id: transfer_id.clone(),
+                    title,
+                    content,
+                    color,
+                    is_checklist,
+                    checklist,
+                    attachments: att_infos,
+                    source_is_vault,
+                };
+                let bytes = serde_json::to_vec(&note_offer).map_err(|e| e.to_string())?;
+                send_frame(FRAME_NOTE_OFFER, &bytes)?;
+                for att in attachments {
+                    self.stream_attachment_with(
+                        chunk_size,
+                        &transfer_id,
+                        &att,
+                        source_is_vault,
+                        stop,
+                        send_frame,
+                    )?;
+                }
+                self.mark_transfer_done(&transfer_id);
+            }
+            OutCommand::StandaloneFile {
+                transfer_id,
+                att,
+                source_is_vault,
+            } => {
+                self.stream_attachment_with(
+                    chunk_size,
+                    &transfer_id,
+                    &att,
+                    source_is_vault,
+                    stop,
+                    send_frame,
+                )?;
+                self.mark_transfer_done(&transfer_id);
+            }
+            OutCommand::Disconnect => {
+                let _ = send_frame(FRAME_DISCONNECT, b"BYE");
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_incoming_frame(
+        &self,
+        peer_name: &str,
+        ftype: u8,
+        body: &[u8],
+    ) -> Result<bool, String> {
+        match ftype {
+            FRAME_CHAT_MSG => {
+                if let Ok(msg) = serde_json::from_slice::<WireChatPayload>(body) {
+                    let mut g = self.inner.lock().unwrap();
+                    g.messages.push(P2pChatMessage {
+                        id: msg.id,
+                        sender: peer_name.to_string(),
+                        from_self: false,
+                        text: msg.text,
+                        timestamp: msg.timestamp,
+                    });
+                    drop(g);
+                    self.emit_update();
+                }
+            }
+            FRAME_NOTE_OFFER => {
+                if let Ok(offer) = serde_json::from_slice::<WireNoteOfferPayload>(body) {
+                    let total: u64 = offer.attachments.iter().map(|a| a.size_bytes).sum();
+                    let done = offer.attachments.is_empty();
+                    let mut g = self.inner.lock().unwrap();
+                    g.transfers.insert(
+                        0,
+                        P2pTransferItem {
+                            id: offer.id,
+                            direction: "in".to_string(),
+                            kind: "note".to_string(),
+                            title: offer.title,
+                            note_content: offer.content,
+                            color: offer.color,
+                            is_checklist: offer.is_checklist,
+                            checklist: offer.checklist,
+                            attachments: offer.attachments,
+                            size_bytes: total,
+                            bytes_transferred: 0,
+                            done,
+                            source_is_vault: offer.source_is_vault,
+                            saved_to: None,
+                        },
+                    );
+                    drop(g);
+                    self.emit_update();
+                }
+            }
+            FRAME_FILE_OFFER => {
+                if let Ok(offer) = serde_json::from_slice::<WireFileOfferPayload>(body) {
+                    if offer.size_bytes > P2P_MAX_INCOMING_BYTES {
+                        return Ok(true);
+                    }
+                    let mut g = self.inner.lock().unwrap();
+                    g.incoming_blobs.insert(
+                        offer.id.clone(),
+                        IncomingBlob {
+                            note_transfer_id: offer.note_transfer_id.clone(),
+                            name: offer.name.clone(),
+                            mime_type: offer.mime_type.clone(),
+                            size_bytes: offer.size_bytes,
+                            data: Zeroizing::new(Vec::new()),
+                        },
+                    );
+                    if offer.note_transfer_id == offer.id {
+                        g.transfers.insert(
+                            0,
+                            P2pTransferItem {
+                                id: offer.id.clone(),
+                                direction: "in".to_string(),
+                                kind: "file".to_string(),
+                                title: offer.name.clone(),
+                                note_content: String::new(),
+                                color: if offer.source_is_vault {
+                                    "emerald".to_string()
+                                } else {
+                                    "indigo".to_string()
+                                },
+                                is_checklist: false,
+                                checklist: vec![],
+                                attachments: vec![P2pAttachmentInfo {
+                                    id: offer.id,
+                                    name: offer.name,
+                                    mime_type: offer.mime_type,
+                                    kind: offer.kind,
+                                    size_bytes: offer.size_bytes,
+                                }],
+                                size_bytes: offer.size_bytes,
+                                bytes_transferred: 0,
+                                done: false,
+                                source_is_vault: offer.source_is_vault,
+                                saved_to: None,
+                            },
+                        );
+                    }
+                    drop(g);
+                    self.emit_update();
+                }
+            }
+            FRAME_FILE_CHUNK => {
+                if body.len() >= 2 {
+                    let id_len = u16::from_be_bytes([body[0], body[1]]) as usize;
+                    if body.len() >= 2 + id_len {
+                        let fid = String::from_utf8_lossy(&body[2..2 + id_len]).to_string();
+                        let chunk = &body[2 + id_len..];
+                        let mut emit_now = false;
+                        if let Ok(mut g) = self.inner.lock() {
+                            let mut note_tid: Option<String> = None;
+                            if let Some(blob) = g.incoming_blobs.get_mut(&fid) {
+                                if (blob.data.len() as u64) + (chunk.len() as u64)
+                                    <= blob.size_bytes.min(P2P_MAX_INCOMING_BYTES)
+                                {
+                                    blob.data.extend_from_slice(chunk);
+                                    note_tid = Some(blob.note_transfer_id.clone());
+                                }
+                            }
+                            if let Some(tid) = note_tid {
+                                if let Some(tr) = g.transfers.iter_mut().find(|t| t.id == tid) {
+                                    tr.bytes_transferred += chunk.len() as u64;
+                                    emit_now = tr.bytes_transferred % (CHUNK_SIZE as u64 * 2)
+                                        < (chunk.len() as u64)
+                                        || tr.bytes_transferred >= tr.size_bytes;
+                                }
+                            }
+                        }
+                        if emit_now {
+                            self.emit_update();
+                        }
+                    }
+                }
+            }
+            FRAME_FILE_END => {
+                if let Ok(end) = serde_json::from_slice::<WireFileEndPayload>(body) {
+                    let mut g = self.inner.lock().unwrap();
+                    if let Some(tid) = g
+                        .incoming_blobs
+                        .get(&end.id)
+                        .map(|b| b.note_transfer_id.clone())
+                    {
+                        let all_done = g
+                            .transfers
+                            .iter()
+                            .find(|t| t.id == tid)
+                            .map(|tr| {
+                                tr.attachments.iter().all(|a| {
+                                    g.incoming_blobs
+                                        .get(&a.id)
+                                        .map(|b| b.data.len() as u64 >= b.size_bytes)
+                                        .unwrap_or(false)
+                                })
+                            })
+                            .unwrap_or(false);
+                        if let Some(tr) = g.transfers.iter_mut().find(|t| t.id == tid) {
+                            if all_done || tid == end.id {
+                                tr.done = true;
+                            }
+                        }
+                    }
+                    drop(g);
+                    self.emit_update();
+                }
+            }
+            FRAME_DISCONNECT => return Ok(false),
+            _ => {}
+        }
+        Ok(true)
+    }
+
+    pub fn start_online_host(self: &Arc<Self>, device_name: Option<String>) -> P2pSnapshot {
+        self.stop_session(false);
+        let code = generate_online_room_code();
+        let stop = Arc::new(AtomicBool::new(false));
+        {
+            let mut g = self.inner.lock().unwrap();
+            if let Some(n) = device_name.filter(|s| !s.trim().is_empty()) {
+                g.device_name = n.trim().chars().take(32).collect();
+            }
+            g.mode = "online".to_string();
+            g.pairing_code = code;
+            g.status = "hosting".to_string();
+            g.peer_name = None;
+            g.sas_code = None;
+            g.error = None;
+            g.failed_auth_attempts = 0;
+            g.session_stop = Some(stop);
+        }
+        self.emit_update();
+        self.snapshot()
+    }
+
+    pub fn start_online_connect(
+        self: &Arc<Self>,
+        room_code: String,
+        device_name: Option<String>,
+    ) -> Result<P2pSnapshot, String> {
+        let norm = normalize_pairing_code(&room_code);
+        if norm.len() < 6 {
+            return Err("Informe o código da sala (ex: LP-ABCD-EFGH).".to_string());
+        }
+        self.stop_session(false);
+        let stop = Arc::new(AtomicBool::new(false));
+        {
+            let mut g = self.inner.lock().unwrap();
+            if let Some(n) = device_name.filter(|s| !s.trim().is_empty()) {
+                g.device_name = n.trim().chars().take(32).collect();
+            }
+            g.mode = "online".to_string();
+            g.pairing_code = room_code.trim().to_uppercase();
+            g.status = "connecting".to_string();
+            g.peer_name = None;
+            g.sas_code = None;
+            g.error = None;
+            g.failed_auth_attempts = 0;
+            g.session_stop = Some(stop);
+        }
+        self.emit_update();
+        Ok(self.snapshot())
+    }
+
+    pub fn webrtc_channel_open(
+        self: &Arc<Self>,
+        i_am_host: bool,
+        room_code: String,
+    ) -> Result<Vec<u8>, String> {
+        let my_secret = StaticSecret::from(random_bytes::<32>());
+        let my_pub = PublicKey::from(&my_secret).to_bytes();
+        let my_salt = random_bytes::<16>();
+        let my_name = {
+            let mut g = self.inner.lock().unwrap();
+            let name = g.device_name.clone();
+            g.webrtc_session = Some(WebrtcCryptoSession {
+                i_am_host,
+                my_name: name.clone(),
+                room_code,
+                my_secret,
+                my_pub,
+                my_salt,
+                peer_name: None,
+                tx_key: None,
+                rx_key: None,
+                tx_seq: 0,
+                rx_seq: 0,
+                sas: None,
+                auth_verified: false,
+            });
+            name
+        };
+        Ok(build_hello_bytes(&my_pub, &my_salt, &my_name))
+    }
+
+    pub fn webrtc_recv_packet(self: &Arc<Self>, packet: Vec<u8>) -> Result<(), String> {
+        // Phase 1: Hello -> derive keys + emit FRAME_AUTH_VERIFY
+        // Phase 2: Verify peer's FRAME_AUTH_VERIFY -> mark connected + spawn writer thread
+        // Phase 3: Dispatch decrypted application frame
+        enum Action {
+            EmitTx(Vec<u8>),
+            ConnectedAndEmit {
+                app: Option<AppHandle>,
+                out_rx: mpsc::Receiver<OutCommand>,
+                tx_key: Zeroizing<[u8; 32]>,
+                tx_seq: u64,
+                stop: Arc<AtomicBool>,
+            },
+            HandleFrame {
+                peer_name: String,
+                ftype: u8,
+                body: Zeroizing<Vec<u8>>,
+            },
+        }
+
+        let action = {
+            let mut g = self.inner.lock().unwrap();
+            let sess = g
+                .webrtc_session
+                .as_mut()
+                .ok_or_else(|| "Sessão WebRTC inativa.".to_string())?;
+
+            if sess.peer_name.is_none() {
+                let (peer_pub, peer_salt, peer_name) = parse_hello_bytes(&packet)?;
+                let (host_salt, guest_salt, host_name, guest_name) = if sess.i_am_host {
+                    (&sess.my_salt, &peer_salt, sess.my_name.as_str(), peer_name.as_str())
+                } else {
+                    (&peer_salt, &sess.my_salt, peer_name.as_str(), sess.my_name.as_str())
+                };
+                let (tx_key, rx_key, sas) = derive_session_keys(
+                    &sess.my_secret,
+                    &sess.my_pub,
+                    &peer_pub,
+                    host_salt,
+                    guest_salt,
+                    host_name,
+                    guest_name,
+                    &sess.room_code,
+                    sess.i_am_host,
+                )?;
+                let mut tx_seq = sess.tx_seq;
+                let verify_pkt =
+                    build_encrypted_packet(&tx_key, &mut tx_seq, FRAME_AUTH_VERIFY, b"OK-LP2P-V1")?;
+                sess.tx_seq = tx_seq;
+                sess.tx_key = Some(tx_key);
+                sess.rx_key = Some(rx_key);
+                sess.sas = Some(sas);
+                sess.peer_name = Some(peer_name);
+                Action::EmitTx(verify_pkt)
+            } else if !sess.auth_verified {
+                let rx_key = sess
+                    .rx_key
+                    .as_ref()
+                    .ok_or_else(|| "Missing RX key".to_string())?;
+                let (vf_type, vf_body) =
+                    open_encrypted_packet(rx_key, &mut sess.rx_seq, &packet)
+                        .map_err(|_| "Código da sala incorreto ou handshake rejeitado.".to_string())?;
+                if vf_type != FRAME_AUTH_VERIFY || vf_body.as_slice() != b"OK-LP2P-V1" {
+                    return Err("Falha na verificação mútua de autenticidade.".to_string());
+                }
+                sess.auth_verified = true;
+                let peer_name = sess.peer_name.clone();
+                let sas = sess.sas.clone();
+                let tx_key = sess
+                    .tx_key
+                    .clone()
+                    .ok_or_else(|| "Missing TX key".to_string())?;
+                let tx_seq = sess.tx_seq;
+                let (out_tx, out_rx) = mpsc::channel::<OutCommand>();
+                if let Some(prev_stop) = g.session_stop.take() {
+                    prev_stop.store(true, Ordering::Relaxed);
+                }
+                let stop = Arc::new(AtomicBool::new(false));
+                g.session_stop = Some(stop.clone());
+                g.status = "connected".to_string();
+                g.peer_name = peer_name;
+                g.sas_code = sas;
+                g.error = None;
+                g.failed_auth_attempts = 0;
+                g.out_tx = Some(out_tx);
+                let app = g.app_handle.clone();
+                Action::ConnectedAndEmit {
+                    app,
+                    out_rx,
+                    tx_key,
+                    tx_seq,
+                    stop,
+                }
+            } else {
+                let rx_key = sess
+                    .rx_key
+                    .as_ref()
+                    .ok_or_else(|| "Missing RX key".to_string())?;
+                let (ftype, body) = open_encrypted_packet(rx_key, &mut sess.rx_seq, &packet)?;
+                let peer_name = sess
+                    .peer_name
+                    .clone()
+                    .unwrap_or_else(|| "Peer".to_string());
+                Action::HandleFrame {
+                    peer_name,
+                    ftype,
+                    body,
+                }
+            }
+        };
+
+        match action {
+            Action::EmitTx(pkt) => {
+                let g = self.inner.lock().unwrap();
+                if let Some(app) = &g.app_handle {
+                    let _ = app.emit("p2p-webrtc-tx", pkt);
+                }
+            }
+            Action::ConnectedAndEmit {
+                app,
+                out_rx,
+                tx_key,
+                mut tx_seq,
+                stop,
+            } => {
+                self.emit_update();
+                let mgr_writer = self.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        match out_rx.recv_timeout(Duration::from_millis(250)) {
+                            Ok(cmd) => {
+                                let is_disc = matches!(cmd, OutCommand::Disconnect);
+                                let res = mgr_writer.process_out_command(
+                                    cmd,
+                                    WEBRTC_CHUNK_SIZE,
+                                    &stop,
+                                    &mut |ftype, body| {
+                                        let pkt = build_encrypted_packet(
+                                            &tx_key,
+                                            &mut tx_seq,
+                                            ftype,
+                                            body,
+                                        )?;
+                                        if let Some(ref handle) = app {
+                                            handle
+                                                .emit("p2p-webrtc-tx", pkt)
+                                                .map_err(|e| format!("Emit TX error: {e}"))?;
+                                        }
+                                        Ok(())
+                                    },
+                                );
+                                if is_disc || res.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                });
+            }
+            Action::HandleFrame {
+                peer_name,
+                ftype,
+                body,
+            } => {
+                if !self.handle_incoming_frame(&peer_name, ftype, &body)? {
+                    self.webrtc_channel_closed();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn webrtc_channel_closed(self: &Arc<Self>) {
+        let mut changed = false;
+        {
+            let mut g = self.inner.lock().unwrap();
+            if g.mode == "online" {
+                let was_host = g
+                    .webrtc_session
+                    .as_ref()
+                    .map(|s| s.i_am_host)
+                    .unwrap_or(g.status == "hosting");
+                if let Some(stop) = g.session_stop.take() {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                g.out_tx = None;
+                g.webrtc_session = None;
+                if g.status != "idle" {
+                    g.status = if was_host {
+                        "hosting".to_string()
+                    } else {
+                        "idle".to_string()
+                    };
+                    g.peer_name = None;
+                    g.sas_code = None;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.emit_update();
+        }
+    }
+
+    pub fn webrtc_set_error(self: &Arc<Self>, err: String) {
+        {
+            let mut g = self.inner.lock().unwrap();
+            let was_host = g
+                .webrtc_session
+                .as_ref()
+                .map(|s| s.i_am_host)
+                .unwrap_or(false);
+            if let Some(stop) = g.session_stop.take() {
+                stop.store(true, Ordering::Relaxed);
+            }
+            g.out_tx = None;
+            g.webrtc_session = None;
+            g.status = if was_host {
+                "hosting".to_string()
+            } else {
+                "idle".to_string()
+            };
+            g.peer_name = None;
+            g.sas_code = None;
+            g.error = Some(err);
+        }
+        self.emit_update();
+    }
+
+    fn stream_attachment_with<F>(
+        &self,
+        chunk_size: usize,
         note_transfer_id: &str,
         att: &OutAttachmentSpec,
         source_is_vault: bool,
         stop: &Arc<AtomicBool>,
-    ) -> Result<(), String> {
+        send_frame: &mut F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(u8, &[u8]) -> Result<(), String>,
+    {
         let offer = WireFileOfferPayload {
             id: att.id.clone(),
             note_transfer_id: note_transfer_id.to_string(),
@@ -1168,7 +1750,7 @@ impl P2pManager {
             source_is_vault,
         };
         let offer_bytes = serde_json::to_vec(&offer).map_err(|e| e.to_string())?;
-        write_encrypted_frame(stream, key, seq, FRAME_FILE_OFFER, &offer_bytes)?;
+        send_frame(FRAME_FILE_OFFER, &offer_bytes)?;
 
         let id_bytes = att.id.as_bytes();
         let mut sent = 0u64;
@@ -1176,7 +1758,7 @@ impl P2pManager {
         match &att.source {
             OutAttachmentSource::PublicFile(path) => {
                 let mut f = File::open(path).map_err(|e| format!("Open file failed: {e}"))?;
-                let mut buf = vec![0u8; CHUNK_SIZE];
+                let mut buf = vec![0u8; chunk_size];
                 loop {
                     if stop.load(Ordering::Relaxed) {
                         return Err("Cancelled".to_string());
@@ -1189,7 +1771,7 @@ impl P2pManager {
                     packet.extend_from_slice(&(id_bytes.len() as u16).to_be_bytes());
                     packet.extend_from_slice(id_bytes);
                     packet.extend_from_slice(&buf[..n]);
-                    write_encrypted_frame(stream, key, seq, FRAME_FILE_CHUNK, &packet)?;
+                    send_frame(FRAME_FILE_CHUNK, &packet)?;
                     sent += n as u64;
                     self.add_transfer_progress(note_transfer_id, sent);
                 }
@@ -1201,13 +1783,13 @@ impl P2pManager {
                     if stop.load(Ordering::Relaxed) {
                         return Err("Cancelled".to_string());
                     }
-                    let end = (offset + CHUNK_SIZE as u64 - 1).min(total - 1);
+                    let end = (offset + chunk_size as u64 - 1).min(total - 1);
                     let (_mime, _tot, pt_chunk) = self.vault.read_blob_range(file_id, offset, end)?;
                     let mut packet = Vec::with_capacity(2 + id_bytes.len() + pt_chunk.len());
                     packet.extend_from_slice(&(id_bytes.len() as u16).to_be_bytes());
                     packet.extend_from_slice(id_bytes);
                     packet.extend_from_slice(&pt_chunk);
-                    write_encrypted_frame(stream, key, seq, FRAME_FILE_CHUNK, &packet)?;
+                    send_frame(FRAME_FILE_CHUNK, &packet)?;
                     let chunk_len = pt_chunk.len() as u64;
                     offset += chunk_len;
                     sent += chunk_len;
@@ -1218,7 +1800,7 @@ impl P2pManager {
 
         let end_bytes = serde_json::to_vec(&WireFileEndPayload { id: att.id.clone() })
             .map_err(|e| e.to_string())?;
-        write_encrypted_frame(stream, key, seq, FRAME_FILE_END, &end_bytes)?;
+        send_frame(FRAME_FILE_END, &end_bytes)?;
         Ok(())
     }
 
@@ -1703,5 +2285,56 @@ mod tests {
         guest_vm.verify_and_destroy_vault("guest-secret-pass", true, true).unwrap();
         let _ = fs::remove_dir_all(&host_dir);
         let _ = fs::remove_dir_all(&guest_dir);
+    }
+
+    #[test]
+    fn online_signal_and_webrtc_packet_crypto_roundtrip() {
+        let code = generate_online_room_code();
+        assert!(code.starts_with("LP-"));
+        let (topic_a, enc_a) =
+            signal_encrypt(&code, "host", r#"{"sdp":"offer-data"}"#).unwrap();
+        let (topic_b, _) = signal_topic_and_key(&code.to_lowercase()).unwrap();
+        assert_eq!(topic_a, topic_b);
+        assert!(topic_a.starts_with("lp2p-"));
+        assert!(enc_a.starts_with("LP2PSIG1:"));
+
+        let dec = signal_decrypt(&code, &enc_a).unwrap();
+        assert_eq!(dec.role, "host");
+        assert_eq!(dec.payload_json, r#"{"sdp":"offer-data"}"#);
+        // Wrong room code must fail AEAD authentication
+        assert!(signal_decrypt("LP-9999-8888", &enc_a).is_none());
+
+        // Simulated WebRTC E2EE key agreement & authenticated packet framing
+        let host_sec = StaticSecret::from(random_bytes::<32>());
+        let guest_sec = StaticSecret::from(random_bytes::<32>());
+        let host_pub = PublicKey::from(&host_sec).to_bytes();
+        let guest_pub = PublicKey::from(&guest_sec).to_bytes();
+        let h_salt = random_bytes::<16>();
+        let g_salt = random_bytes::<16>();
+
+        let h_hello = build_hello_bytes(&host_pub, &h_salt, "Alice");
+        let (parsed_pub, parsed_salt, parsed_name) = parse_hello_bytes(&h_hello).unwrap();
+        assert_eq!(parsed_pub, host_pub);
+        assert_eq!(parsed_salt, h_salt);
+        assert_eq!(parsed_name, "Alice");
+
+        let (h_tx, h_rx, h_sas) = derive_session_keys(
+            &host_sec, &host_pub, &guest_pub, &h_salt, &g_salt, "Alice", "Bob", &code, true,
+        )
+        .unwrap();
+        let (g_tx, g_rx, g_sas) = derive_session_keys(
+            &guest_sec, &guest_pub, &host_pub, &h_salt, &g_salt, "Alice", "Bob", &code, false,
+        )
+        .unwrap();
+        assert_eq!(h_sas, g_sas);
+
+        let mut h_seq = 0u64;
+        let mut g_rx_seq = 0u64;
+        let pkt = build_encrypted_packet(&h_tx, &mut h_seq, FRAME_CHAT_MSG, b"hello online").unwrap();
+        let (ftype, pt) = open_encrypted_packet(&g_rx, &mut g_rx_seq, &pkt).unwrap();
+        assert_eq!(ftype, FRAME_CHAT_MSG);
+        assert_eq!(pt.as_slice(), b"hello online");
+        assert_ne!(&*h_rx, &[0u8; 32]);
+        assert_ne!(&*g_tx, &[0u8; 32]);
     }
 }

@@ -21,6 +21,7 @@ import {
 import { api } from "./api";
 import { getStrings } from "./i18n";
 import { htmlToPlainText } from "./utils/richText";
+import { initWebrtcTxListener, stopWebrtcTransport } from "./utils/webrtcP2p";
 import type {
   AppPreferences,
   NoteAttachment,
@@ -97,6 +98,7 @@ export const App: React.FC = () => {
   const [showShare, setShowShare] = useState(false);
   const [p2pSnapshot, setP2pSnapshot] = useState<P2pSnapshot>({
     status: "idle",
+    mode: "online",
     device_name: "LockPad-PC",
     port: 47382,
     local_ips: [],
@@ -113,14 +115,26 @@ export const App: React.FC = () => {
   const [quickUnlockError, setQuickUnlockError] = useState<string | null>(null);
   const [showCloseConfirm, setShowCloseConfirm] = useState(false);
   const [detachedIds, setDetachedIds] = useState<string[]>([]);
-  const [appVersion, setAppVersion] = useState("2.1.1");
+  const [appVersion, setAppVersion] = useState("2.2.0");
   const [storeLoaded, setStoreLoaded] = useState(false);
   const [banner, setBanner] = useState<{ text: string; isError?: boolean } | null>(null);
   const t = getStrings(preferences.language);
 
+  const prevP2pStatusRef = useRef<string>("idle");
   const stealthInFlightRef = useRef(false);
   const publicSaveTimerRef = useRef<number | null>(null);
   const vaultSaveTimerRef = useRef<number | null>(null);
+
+  const handleP2pSnapshot = useCallback((nextSnap: P2pSnapshot) => {
+    if (
+      nextSnap.status === "connected" &&
+      prevP2pStatusRef.current !== "connected"
+    ) {
+      setShowShare(true);
+    }
+    prevP2pStatusRef.current = nextSnap.status;
+    setP2pSnapshot(nextSnap);
+  }, []);
 
   const flashBanner = useCallback((text: string, isError = false) => {
     setBanner({ text, isError });
@@ -156,6 +170,7 @@ export const App: React.FC = () => {
     let unlistenVaultUnlocked: (() => void) | undefined;
     let unlistenOpenSettings: (() => void) | undefined;
     let unlistenP2p: (() => void) | undefined;
+    let unlistenWebrtcTx: (() => void) | undefined;
     let unlistenCloseReq: (() => void) | undefined;
 
     (async () => {
@@ -164,7 +179,8 @@ export const App: React.FC = () => {
       if (gate) return;
 
       getVersion().then((v) => setAppVersion(v)).catch(() => {});
-      api.p2pGetState().then(setP2pSnapshot).catch(() => {});
+      api.p2pGetState().then(handleP2pSnapshot).catch(() => {});
+      unlistenWebrtcTx = await initWebrtcTxListener();
 
       const [store, st] = await Promise.all([
         api.getPublicStore(),
@@ -195,7 +211,7 @@ export const App: React.FC = () => {
       });
 
       unlistenP2p = await listen<P2pSnapshot>("p2p-updated", (ev) => {
-        setP2pSnapshot(ev.payload);
+        handleP2pSnapshot(ev.payload);
       });
 
       unlistenPopoutClosed = await listen<string>("note-popout-closed", (ev) => {
@@ -251,9 +267,10 @@ export const App: React.FC = () => {
       if (unlistenVaultUnlocked) unlistenVaultUnlocked();
       if (unlistenOpenSettings) unlistenOpenSettings();
       if (unlistenP2p) unlistenP2p();
+      if (unlistenWebrtcTx) unlistenWebrtcTx();
       if (unlistenCloseReq) unlistenCloseReq();
     };
-  }, [flashBanner, loadVaultSession, popoutParams]);
+  }, [flashBanner, handleP2pSnapshot, loadVaultSession, popoutParams]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -755,6 +772,46 @@ export const App: React.FC = () => {
         )}
       </main>
 
+      {/* Persistent Bottom P2P Room / Chat Indicator */}
+      {!showShare && p2pSnapshot.status !== "idle" && (
+        <div
+          className={`p2p-status-pill ${p2pSnapshot.status}`}
+          role="button"
+          tabIndex={0}
+          onClick={() => {
+            api.p2pGetState().then(handleP2pSnapshot).catch(() => {});
+            setShowShare(true);
+          }}
+        >
+          <span className="p2p-status-dot" />
+          <span className="p2p-status-text">
+            {p2pSnapshot.status === "connected"
+              ? `${t.p2pConnectedWith} ${p2pSnapshot.peer_name ?? ""}`
+              : p2pSnapshot.status === "connecting"
+              ? `${t.p2pDockConnecting} (${p2pSnapshot.pairing_code})`
+              : p2pSnapshot.mode === "online"
+              ? `${t.p2pDockWaiting} · ${p2pSnapshot.pairing_code}`
+              : `${t.p2pDockWaiting} (${p2pSnapshot.port} · ${p2pSnapshot.pairing_code})`}
+          </span>
+          {p2pSnapshot.status === "connected" && (
+            <span className="p2p-status-action">{t.p2pDockOpenChat}</span>
+          )}
+          <button
+            type="button"
+            className="icon-btn"
+            style={{ width: 22, height: 22, marginLeft: 2 }}
+            title={p2pSnapshot.status === "hosting" ? t.p2pStopHost : t.p2pDisconnect}
+            onClick={(e) => {
+              e.stopPropagation();
+              stopWebrtcTransport();
+              void api.p2pDisconnect(false).then(handleP2pSnapshot);
+            }}
+          >
+            <X size={12} />
+          </button>
+        </div>
+      )}
+
       {/* Bottom Floating Dock */}
       <footer className="bottom-dock">
         <button className="dock-primary-btn" onClick={() => addNote(false)}>
@@ -772,7 +829,7 @@ export const App: React.FC = () => {
             }`}
             title={t.p2pTip}
             onClick={() => {
-              api.p2pGetState().then(setP2pSnapshot).catch(() => {});
+              api.p2pGetState().then(handleP2pSnapshot).catch(() => {});
               setShowShare(true);
             }}
           >
@@ -918,7 +975,7 @@ export const App: React.FC = () => {
           publicNotes={publicNotes}
           vaultStatus={vaultStatus}
           vaultManifest={vaultManifest}
-          onSnapshotUpdate={setP2pSnapshot}
+          onSnapshotUpdate={handleP2pSnapshot}
           onPublicNotesUpdated={(notes) => setPublicNotes(notes)}
           onVaultManifestUpdated={(manifest) => setVaultManifest(manifest)}
           onRequestUnlockVault={() => {

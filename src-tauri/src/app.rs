@@ -1,5 +1,5 @@
 use crate::models::{AppPreferences, PublicStore, StickyNote, VaultManifest, VaultStatus};
-use crate::p2p::{P2pManager, P2pSnapshot};
+use crate::p2p::{signal_poll, signal_post, P2pManager, P2pSnapshot, SignalPollResult};
 use crate::updater::{self, UpdateCheckResult};
 use crate::vault::VaultManager;
 use std::collections::HashSet;
@@ -777,6 +777,69 @@ fn p2p_disconnect(clear_history: bool, state: State<Arc<AppRuntime>>) -> P2pSnap
 }
 
 #[tauri::command]
+fn p2p_start_online_host(
+    device_name: Option<String>,
+    state: State<Arc<AppRuntime>>,
+) -> P2pSnapshot {
+    state.p2p.start_online_host(device_name)
+}
+
+#[tauri::command]
+fn p2p_start_online_connect(
+    room_code: String,
+    device_name: Option<String>,
+    state: State<Arc<AppRuntime>>,
+) -> Result<P2pSnapshot, String> {
+    state.p2p.start_online_connect(room_code, device_name)
+}
+
+#[tauri::command]
+async fn p2p_signal_post(
+    room_code: String,
+    role: String,
+    payload_json: String,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || signal_post(room_code, role, payload_json))
+        .await
+        .map_err(|e| format!("Signaling task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn p2p_signal_poll(
+    room_code: String,
+    expected_role: String,
+    seen_ids: Vec<String>,
+) -> Result<Option<SignalPollResult>, String> {
+    tauri::async_runtime::spawn_blocking(move || signal_poll(room_code, expected_role, seen_ids))
+        .await
+        .map_err(|e| format!("Signaling poll task failed: {e}"))?
+}
+
+#[tauri::command]
+fn p2p_webrtc_channel_open(
+    i_am_host: bool,
+    room_code: String,
+    state: State<Arc<AppRuntime>>,
+) -> Result<Vec<u8>, String> {
+    state.p2p.webrtc_channel_open(i_am_host, room_code)
+}
+
+#[tauri::command]
+fn p2p_webrtc_recv_packet(packet: Vec<u8>, state: State<Arc<AppRuntime>>) -> Result<(), String> {
+    state.p2p.webrtc_recv_packet(packet)
+}
+
+#[tauri::command]
+fn p2p_webrtc_closed(state: State<Arc<AppRuntime>>) {
+    state.p2p.webrtc_channel_closed();
+}
+
+#[tauri::command]
+fn p2p_webrtc_set_error(error: String, state: State<Arc<AppRuntime>>) {
+    state.p2p.webrtc_set_error(error);
+}
+
+#[tauri::command]
 fn p2p_send_chat(text: String, state: State<Arc<AppRuntime>>) -> Result<P2pSnapshot, String> {
     state.p2p.send_chat(text)
 }
@@ -1394,6 +1457,14 @@ pub fn run() {
             p2p_start_host,
             p2p_connect,
             p2p_disconnect,
+            p2p_start_online_host,
+            p2p_start_online_connect,
+            p2p_signal_post,
+            p2p_signal_poll,
+            p2p_webrtc_channel_open,
+            p2p_webrtc_recv_packet,
+            p2p_webrtc_closed,
+            p2p_webrtc_set_error,
             p2p_send_chat,
             p2p_send_note,
             p2p_send_files,

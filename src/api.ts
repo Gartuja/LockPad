@@ -3,6 +3,7 @@ import type {
   AppPreferences,
   P2pSnapshot,
   PublicStore,
+  SignalPollResult,
   StickyNote,
   UpdateCheckResult,
   VaultManifest,
@@ -136,6 +137,25 @@ export const api = {
     }),
   p2pDisconnect: (clearHistory: boolean) =>
     invoke<P2pSnapshot>("p2p_disconnect", { clearHistory }),
+  p2pStartOnlineHost: (deviceName?: string) =>
+    invoke<P2pSnapshot>("p2p_start_online_host", { deviceName }),
+  p2pStartOnlineConnect: (roomCode: string, deviceName?: string) =>
+    invoke<P2pSnapshot>("p2p_start_online_connect", { roomCode, deviceName }),
+  p2pSignalPost: (roomCode: string, role: string, payloadJson: string) =>
+    invoke<void>("p2p_signal_post", { roomCode, role, payloadJson }),
+  p2pSignalPoll: (roomCode: string, expectedRole: string, seenIds: string[]) =>
+    invoke<SignalPollResult | null>("p2p_signal_poll", {
+      roomCode,
+      expectedRole,
+      seenIds,
+    }),
+  p2pWebrtcChannelOpen: (iAmHost: boolean, roomCode: string) =>
+    invoke<number[]>("p2p_webrtc_channel_open", { iAmHost, roomCode }),
+  p2pWebrtcRecvPacket: (packet: number[]) =>
+    invoke<void>("p2p_webrtc_recv_packet", { packet }),
+  p2pWebrtcClosed: () => invoke<void>("p2p_webrtc_closed"),
+  p2pWebrtcSetError: (error: string) =>
+    invoke<void>("p2p_webrtc_set_error", { error }),
   p2pSendChat: (text: string) => invoke<P2pSnapshot>("p2p_send_chat", { text }),
   p2pSendNote: (note: StickyNote, fromVault: boolean) =>
     invoke<P2pSnapshot>("p2p_send_note", { note, fromVault }),

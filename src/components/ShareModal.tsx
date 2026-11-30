@@ -4,6 +4,7 @@ import {
   Check,
   Copy,
   Download,
+  Globe,
   Lock,
   MessageSquare,
   Paperclip,
@@ -16,6 +17,11 @@ import {
 import { ShareSignalIcon } from "./Icons";
 import { api, formatBytes } from "../api";
 import { getStrings } from "../i18n";
+import {
+  joinOnlineRoom,
+  startOnlineHostRoom,
+  stopWebrtcTransport,
+} from "../utils/webrtcP2p";
 import type {
   Language,
   P2pSnapshot,
@@ -50,14 +56,19 @@ export const ShareModal: React.FC<ShareModalProps> = ({
   onClose,
 }) => {
   const t = getStrings(lang);
+  const [transportTab, setTransportTab] = useState<"online" | "lan">(
+    snapshot.mode || "online"
+  );
   const [connTab, setConnTab] = useState<"host" | "join">("host");
   const [activeTab, setActiveTab] = useState<"chat" | "send" | "inbox">("chat");
   const [deviceName, setDeviceName] = useState(snapshot.device_name || "LockPad-PC");
+  const [roomInput, setRoomInput] = useState("");
   const [hostInput, setHostInput] = useState("");
   const [portInput, setPortInput] = useState("47382");
   const [pinInput, setPinInput] = useState("");
   const [chatText, setChatText] = useState("");
   const [copied, setCopied] = useState(false);
+  const [copiedRoom, setCopiedRoom] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
@@ -65,6 +76,18 @@ export const ShareModal: React.FC<ShareModalProps> = ({
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [snapshot.messages.length, activeTab]);
+
+  useEffect(() => {
+    if (snapshot.status === "connected") {
+      setActiveTab("chat");
+    }
+  }, [snapshot.status]);
+
+  useEffect(() => {
+    if (snapshot.status === "hosting" || snapshot.status === "connecting") {
+      setTransportTab(snapshot.mode || "online");
+    }
+  }, [snapshot.status, snapshot.mode]);
 
   const handleInvitePasteOrChange = (val: string) => {
     const trimmed = val.trim();
@@ -79,10 +102,50 @@ export const ShareModal: React.FC<ShareModalProps> = ({
     setHostInput(val);
   };
 
+  const handleStartOnlineHost = async () => {
+    setError(null);
+    setBusy(true);
+    try {
+      await startOnlineHostRoom(deviceName);
+      const s = await api.p2pGetState();
+      onSnapshotUpdate(s);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleJoinOnline = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setBusy(true);
+    try {
+      await joinOnlineRoom(roomInput, deviceName);
+      const s = await api.p2pGetState();
+      onSnapshotUpdate(s);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCopyRoomCode = async () => {
+    try {
+      await navigator.clipboard.writeText(snapshot.pairing_code);
+      setCopiedRoom(true);
+      setTimeout(() => setCopiedRoom(false), 1800);
+    } catch {
+      // Ignore
+    }
+  };
+
   const handleStartHost = async () => {
     setError(null);
     setBusy(true);
     try {
+      stopWebrtcTransport();
       const s = await api.p2pStartHost(deviceName);
       onSnapshotUpdate(s);
     } catch (err) {
@@ -97,6 +160,7 @@ export const ShareModal: React.FC<ShareModalProps> = ({
     setError(null);
     setBusy(true);
     try {
+      stopWebrtcTransport();
       const p = parseInt(portInput, 10) || 47382;
       const s = await api.p2pConnect(hostInput, p, pinInput, deviceName);
       onSnapshotUpdate(s);
@@ -229,7 +293,10 @@ export const ShareModal: React.FC<ShareModalProps> = ({
               <button
                 className="btn"
                 style={{ padding: "5px 9px", fontSize: 11.5 }}
-                onClick={() => api.p2pDisconnect(false).then(onSnapshotUpdate)}
+                onClick={() => {
+                  stopWebrtcTransport();
+                  void api.p2pDisconnect(false).then(onSnapshotUpdate);
+                }}
               >
                 {snapshot.status === "hosting" ? t.p2pStopHost : t.p2pDisconnect}
               </button>
@@ -284,6 +351,25 @@ export const ShareModal: React.FC<ShareModalProps> = ({
             <div style={{ display: "flex", gap: 6 }}>
               <button
                 type="button"
+                className={`btn ${transportTab === "online" ? "btn-primary" : ""}`}
+                style={{ flex: 1, fontSize: 12, padding: "7px 8px" }}
+                onClick={() => setTransportTab("online")}
+              >
+                <Globe size={13} /> {t.p2pOnlineModeTab}
+              </button>
+              <button
+                type="button"
+                className={`btn ${transportTab === "lan" ? "btn-primary" : ""}`}
+                style={{ flex: 1, fontSize: 12, padding: "7px 8px" }}
+                onClick={() => setTransportTab("lan")}
+              >
+                <Wifi size={13} /> {t.p2pLanModeTab}
+              </button>
+            </div>
+
+            <div style={{ display: "flex", gap: 6 }}>
+              <button
+                type="button"
                 className={`btn ${connTab === "host" ? "btn-primary" : ""}`}
                 style={{ flex: 1 }}
                 onClick={() => setConnTab("host")}
@@ -300,9 +386,80 @@ export const ShareModal: React.FC<ShareModalProps> = ({
               </button>
             </div>
 
-            {connTab === "host" ? (
+            {transportTab === "online" ? (
+              connTab === "host" ? (
+                <div className="setting-row" style={{ flexDirection: "column", alignItems: "stretch", gap: 10 }}>
+                  {!(snapshot.status === "hosting" && snapshot.mode === "online") ? (
+                    <button
+                      className="btn btn-primary"
+                      disabled={busy}
+                      onClick={handleStartOnlineHost}
+                    >
+                      <Globe size={14} /> {t.p2pStartOnlineHost}
+                    </button>
+                  ) : (
+                    <>
+                      <div style={{ fontSize: 12, color: "var(--vault-accent)", fontWeight: 600 }}>
+                        ● {t.p2pWaitingOnlinePeer}
+                      </div>
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          padding: "10px 12px",
+                          borderRadius: 10,
+                          background: "var(--input-bg)",
+                          border: "1px solid var(--card-border)",
+                        }}
+                      >
+                        <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                          <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                            {t.p2pRoomCodeLabel}:
+                          </span>
+                          <strong style={{ fontFamily: "monospace", fontSize: 19, letterSpacing: "0.1em" }}>
+                            {snapshot.pairing_code}
+                          </strong>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          style={{ padding: "6px 12px", fontSize: 12 }}
+                          onClick={handleCopyRoomCode}
+                        >
+                          {copiedRoom ? <Check size={13} /> : <Copy size={13} />}
+                          {copiedRoom ? t.p2pRoomCodeCopied : t.p2pCopyRoomCode}
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              ) : (
+                <form onSubmit={handleJoinOnline} className="setting-row" style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}>
+                  <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                    {t.p2pJoinRoomLabel}
+                  </span>
+                  <input
+                    className="field-input"
+                    style={{ fontFamily: "monospace", fontSize: 16, letterSpacing: "0.08em", textTransform: "uppercase" }}
+                    placeholder={t.p2pRoomPlaceholder}
+                    value={roomInput}
+                    onChange={(e) => setRoomInput(e.target.value.toUpperCase())}
+                  />
+                  <button
+                    type="submit"
+                    className="btn btn-primary"
+                    disabled={busy || snapshot.status === "connecting" || roomInput.trim().length < 6}
+                  >
+                    <Lock size={14} />
+                    {snapshot.status === "connecting" ? t.p2pConnecting : t.p2pConnectBtn}
+                  </button>
+                </form>
+              )
+            ) : connTab === "host" ? (
               <div className="setting-row" style={{ flexDirection: "column", alignItems: "stretch", gap: 10 }}>
-                {snapshot.status !== "hosting" ? (
+                {!(snapshot.status === "hosting" && snapshot.mode === "lan") ? (
                   <button
                     className="btn btn-primary"
                     disabled={busy}
@@ -490,17 +647,37 @@ export const ShareModal: React.FC<ShareModalProps> = ({
                   <div ref={chatEndRef} />
                 </div>
                 {isConnected && (
-                  <form onSubmit={handleSendChat} style={{ display: "flex", gap: 6 }}>
-                    <input
-                      className="field-input"
-                      placeholder={t.p2pChatPlaceholder}
-                      value={chatText}
-                      onChange={(e) => setChatText(e.target.value)}
-                    />
-                    <button type="submit" className="btn btn-primary" disabled={!chatText.trim()}>
-                      <Send size={13} /> {t.p2pSendBtn}
-                    </button>
-                  </form>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    <form onSubmit={handleSendChat} style={{ display: "flex", gap: 6 }}>
+                      <input
+                        className="field-input"
+                        placeholder={t.p2pChatPlaceholder}
+                        value={chatText}
+                        onChange={(e) => setChatText(e.target.value)}
+                      />
+                      <button type="submit" className="btn btn-primary" disabled={!chatText.trim()}>
+                        <Send size={13} /> {t.p2pSendBtn}
+                      </button>
+                    </form>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <button
+                        type="button"
+                        className="btn"
+                        style={{ flex: 1, fontSize: 11.5, padding: "5px 8px" }}
+                        onClick={handleSendLocalFiles}
+                      >
+                        <Paperclip size={13} /> {t.p2pChatSendFile}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        style={{ flex: 1, fontSize: 11.5, padding: "5px 8px" }}
+                        onClick={() => setActiveTab("send")}
+                      >
+                        <StickyIcon size={13} /> {t.p2pChatSendNote}
+                      </button>
+                    </div>
+                  </div>
                 )}
               </div>
             )}

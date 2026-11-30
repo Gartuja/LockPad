@@ -1,6 +1,6 @@
 [package]
 name = "lockpad"
-version = "2.1.1"
+version = "2.2.0"
 description = "LockPad - Notas rápidas com cofre criptografado"
 authors = ["LockPad"]
 edition = "2021"
