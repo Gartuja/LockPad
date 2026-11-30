@@ -118,9 +118,10 @@ export const App: React.FC = () => {
   const [quickUnlockError, setQuickUnlockError] = useState<string | null>(null);
   const [showCloseConfirm, setShowCloseConfirm] = useState(false);
   const [detachedIds, setDetachedIds] = useState<string[]>([]);
-  const [appVersion, setAppVersion] = useState("2.2.2");
+  const [appVersion, setAppVersion] = useState("2.2.3");
   const [storeLoaded, setStoreLoaded] = useState(false);
   const [banner, setBanner] = useState<{ text: string; isError?: boolean } | null>(null);
+  const [intrusionMessage, setIntrusionMessage] = useState<string | null>(null);
   const t = getStrings(preferences.language);
 
   const prevP2pStatusRef = useRef<string>("idle");
@@ -174,6 +175,7 @@ export const App: React.FC = () => {
     let unlistenOpenSettings: (() => void) | undefined;
     let unlistenP2p: (() => void) | undefined;
     let unlistenWebrtcTx: (() => void) | undefined;
+    let unlistenIntrusion: (() => void) | undefined;
     let unlistenCloseReq: (() => void) | undefined;
 
     (async () => {
@@ -215,6 +217,11 @@ export const App: React.FC = () => {
 
       unlistenP2p = await listen<P2pSnapshot>("p2p-updated", (ev) => {
         handleP2pSnapshot(ev.payload);
+      });
+
+      unlistenIntrusion = await listen<string>("intrusion-detected", (ev) => {
+        setVaultManifest(null);
+        setIntrusionMessage(ev.payload || "Aqui Não Camarada");
       });
 
       unlistenPopoutClosed = await listen<string>("note-popout-closed", (ev) => {
@@ -271,12 +278,25 @@ export const App: React.FC = () => {
       if (unlistenOpenSettings) unlistenOpenSettings();
       if (unlistenP2p) unlistenP2p();
       if (unlistenWebrtcTx) unlistenWebrtcTx();
+      if (unlistenIntrusion) unlistenIntrusion();
       if (unlistenCloseReq) unlistenCloseReq();
     };
   }, [flashBanner, handleP2pSnapshot, loadVaultSession, popoutParams]);
 
   useEffect(() => {
+    const isProdBuild = window.location.hostname !== "localhost" && window.location.hostname !== "127.0.0.1";
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isProdBuild) {
+        const keyLower = e.key.toLowerCase();
+        if (
+          e.key === "F12" ||
+          (e.ctrlKey && e.shiftKey && (keyLower === "i" || keyLower === "j" || keyLower === "c")) ||
+          (e.ctrlKey && keyLower === "u")
+        ) {
+          e.preventDefault();
+          return;
+        }
+      }
       if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "l" && vaultStatus.unlocked) {
         e.preventDefault();
         handleLockVault();
@@ -291,8 +311,23 @@ export const App: React.FC = () => {
         setShowQuickUnlock(true);
       }
     };
+    const onContextMenu = (e: MouseEvent) => {
+      if (!isProdBuild) return;
+      const target = e.target as HTMLElement | null;
+      const editable =
+        target?.tagName === "INPUT" ||
+        target?.tagName === "TEXTAREA" ||
+        target?.isContentEditable;
+      if (!editable) {
+        e.preventDefault();
+      }
+    };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("contextmenu", onContextMenu);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("contextmenu", onContextMenu);
+    };
   }, [vaultStatus.unlocked, vaultStatus.exists, handleLockVault]);
 
   const persistPublicNotes = useCallback((next: StickyNote[]) => {
@@ -321,8 +356,12 @@ export const App: React.FC = () => {
     emit("lang-sync", next.language ?? "pt").catch(() => {});
     try {
       await api.savePreferences(next);
-      const st = await api.getVaultStatus();
+      const [st, store] = await Promise.all([
+        api.getVaultStatus(),
+        api.getPublicStore(),
+      ]);
       setVaultStatus(st);
+      setPublicNotes(store.notes);
     } catch (err) {
       flashBanner(String(err), true);
     }
@@ -636,6 +675,29 @@ export const App: React.FC = () => {
         preferences.theme === "light" ? "theme-light" : "theme-dark"
       } ${isVaultView ? "vault-active" : ""}`}
     >
+      {intrusionMessage && (
+        <div
+          style={{
+            position: "fixed",
+            inset: 0,
+            zIndex: 99999,
+            background: "rgba(127, 29, 29, 0.97)",
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 16,
+            padding: 24,
+            textAlign: "center",
+            color: "#ffffff",
+          }}
+        >
+          <AlertTriangle size={64} strokeWidth={2.2} color="#fca5a5" />
+          <div style={{ fontSize: 30, fontWeight: 900, letterSpacing: "0.02em" }}>
+            {intrusionMessage}
+          </div>
+        </div>
+      )}
       {/* Titlebar */}
       <header className="titlebar" data-tauri-drag-region>
         <div className="titlebar-left" data-tauri-drag-region>

@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 use zeroize::Zeroizing;
 
+static INTRUSION_TRIGGERED: AtomicBool = AtomicBool::new(false);
+
 struct AppRuntime {
     vault: Arc<VaultManager>,
     p2p: Arc<P2pManager>,
@@ -16,6 +18,106 @@ struct AppRuntime {
     uninstall_gate_mode: bool,
     pinned_overlays: Mutex<HashSet<String>>,
     desktop_widgets: Mutex<HashSet<String>>,
+}
+
+fn is_debugger_attached() -> bool {
+    #[cfg(all(target_os = "windows", not(debug_assertions), not(test)))]
+    {
+        extern "system" {
+            fn IsDebuggerPresent() -> i32;
+        }
+        return unsafe { IsDebuggerPresent() != 0 };
+    }
+    #[cfg(all(target_os = "linux", not(debug_assertions), not(test)))]
+    {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(val) = line.strip_prefix("TracerPid:") {
+                    if let Ok(pid) = val.trim().parse::<i32>() {
+                        if pid > 0 {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+    #[cfg(any(debug_assertions, test, not(any(target_os = "windows", target_os = "linux"))))]
+    {
+        false
+    }
+}
+
+fn trigger_intrusion_lockdown(app: &AppHandle, runtime: &Arc<AppRuntime>, _reason: &str) {
+    if INTRUSION_TRIGGERED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    runtime.vault.lock();
+    close_vault_popouts(app);
+    sync_screen_protection(app, runtime);
+    let _ = app.emit("intrusion-detected", "Aqui Não Camarada");
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_always_on_top(true);
+        let _ = win.set_focus();
+    }
+
+    #[cfg(not(test))]
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(1600));
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            let _ = std::process::Command::new("shutdown")
+                .args(["/s", "/t", "1", "/f", "/c", "Aqui Nao Camarada"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if std::process::Command::new("systemctl")
+                .arg("poweroff")
+                .spawn()
+                .is_err()
+            {
+                let _ = std::process::Command::new("shutdown")
+                    .args(["-h", "now"])
+                    .spawn();
+            }
+        }
+    });
+}
+
+fn check_vault_intrusion(app: &AppHandle, state: &Arc<AppRuntime>, err: &str) {
+    let is_tamper = err.contains("integridade")
+        || err.contains("verificação criptográfica")
+        || err.contains("Authentication or decryption failed")
+        || err.contains("Corrupted")
+        || err.contains("Invalid DEK");
+    if is_tamper || state.vault.failed_attempts_count() >= 6 {
+        trigger_intrusion_lockdown(app, state, err);
+    }
+}
+
+fn validated_webview_origin(request: &tauri::http::Request<Vec<u8>>) -> Result<&'static str, ()> {
+    let Some(origin_hdr) = request.headers().get("origin").and_then(|v| v.to_str().ok()) else {
+        return Ok("http://tauri.localhost");
+    };
+    match origin_hdr {
+        "http://tauri.localhost" => Ok("http://tauri.localhost"),
+        "https://tauri.localhost" => Ok("https://tauri.localhost"),
+        "tauri://localhost" => Ok("tauri://localhost"),
+        "http://localhost:1420" => Ok("http://localhost:1420"),
+        "http://127.0.0.1:1420" => Ok("http://127.0.0.1:1420"),
+        _ => Err(()),
+    }
+}
+
+fn has_path_traversal(raw: &str) -> bool {
+    raw.contains("..") || raw.contains('\\') || raw.contains('\0')
 }
 
 #[cfg(target_os = "windows")]
@@ -282,6 +384,11 @@ fn save_preferences(
             .lock()
             .map_err(|_| "Lock poisoned".to_string())?;
         let mut store = VaultManager::load_public_store(&guard.data_dir)?;
+        if store.notes.len() == 1 && crate::vault::is_default_welcome_note(&store.notes[0].title) {
+            let (title, content) = crate::vault::default_public_welcome(&preferences.language);
+            store.notes[0].title = title;
+            store.notes[0].content = content;
+        }
         store.preferences = preferences.clone();
         VaultManager::save_public_store(&guard.data_dir, &store)?;
     }
@@ -332,11 +439,18 @@ fn try_unlock_vault(
     state: State<Arc<AppRuntime>>,
 ) -> Result<bool, String> {
     let pass = Zeroizing::new(passphrase);
-    let ok = state.vault.try_unlock(&pass)?;
-    if ok {
-        sync_screen_protection(&app, &state);
+    match state.vault.try_unlock(&pass) {
+        Ok(ok) => {
+            if ok {
+                sync_screen_protection(&app, &state);
+            }
+            Ok(ok)
+        }
+        Err(err) => {
+            check_vault_intrusion(&app, state.inner(), &err);
+            Err(err)
+        }
     }
-    Ok(ok)
 }
 
 #[tauri::command]
@@ -597,13 +711,18 @@ fn touch_vault_activity(state: State<Arc<AppRuntime>>) {
 
 #[tauri::command]
 fn change_passphrase(
+    app: AppHandle,
     current_passphrase: String,
     new_passphrase: String,
     state: State<Arc<AppRuntime>>,
 ) -> Result<(), String> {
-    state
-        .vault
-        .change_passphrase(&current_passphrase, &new_passphrase)
+    let cur = Zeroizing::new(current_passphrase);
+    let nxt = Zeroizing::new(new_passphrase);
+    if let Err(err) = state.vault.change_passphrase(&cur, &nxt) {
+        check_vault_intrusion(&app, state.inner(), &err);
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -927,9 +1046,13 @@ fn verify_and_destroy_vault(
     state: State<Arc<AppRuntime>>,
 ) -> Result<(), String> {
     let pass = Zeroizing::new(passphrase);
-    state
+    if let Err(err) = state
         .vault
-        .verify_and_destroy_vault(&pass, confirmed, also_wipe_public)?;
+        .verify_and_destroy_vault(&pass, confirmed, also_wipe_public)
+    {
+        check_vault_intrusion(&app, state.inner(), &err);
+        return Err(err);
+    }
     if also_wipe_public {
         state.p2p.wipe_all_history();
     }
@@ -1040,7 +1163,7 @@ fn extract_blob_id(uri_path: &str) -> String {
 
 #[cfg(test)]
 mod app_tests {
-    use super::extract_blob_id;
+    use super::{extract_blob_id, has_path_traversal};
 
     #[test]
     fn extract_blob_id_decodes_windows_convert_file_src_paths() {
@@ -1053,6 +1176,14 @@ mod app_tests {
             "456_habbo-habboween.gif"
         );
     }
+
+    #[test]
+    fn path_traversal_guard_catches_escape_sequences() {
+        assert!(has_path_traversal("/blob/../../etc/passwd"));
+        assert!(has_path_traversal("..\\vault.meta"));
+        assert!(has_path_traversal("abc\0def"));
+        assert!(!has_path_traversal("/blob/123_foto-limpa.png"));
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1064,6 +1195,22 @@ pub fn run() {
         .register_uri_scheme_protocol("vault", |ctx, request| {
             let app = ctx.app_handle();
             let runtime = app.state::<Arc<AppRuntime>>();
+
+            let Ok(allowed_origin) = validated_webview_origin(&request) else {
+                return tauri::http::Response::builder()
+                    .status(403)
+                    .body(b"Forbidden".to_vec())
+                    .unwrap();
+            };
+
+            let raw_path = percent_decode_path(request.uri().path());
+            if has_path_traversal(&raw_path) {
+                trigger_intrusion_lockdown(app, &runtime, "Vault path traversal");
+                return tauri::http::Response::builder()
+                    .status(403)
+                    .body(b"Forbidden".to_vec())
+                    .unwrap();
+            }
 
             let file_id = extract_blob_id(request.uri().path());
             if file_id.is_empty() {
@@ -1117,7 +1264,7 @@ pub fn run() {
                 return tauri::http::Response::builder()
                     .status(200)
                     .header("Content-Type", vf.mime_type)
-                    .header("Access-Control-Allow-Origin", "*")
+                    .header("Access-Control-Allow-Origin", allowed_origin)
                     .header("Cache-Control", "no-store, no-cache, must-revalidate")
                     .header("Accept-Ranges", "bytes")
                     .body(Vec::new())
@@ -1132,7 +1279,7 @@ pub fn run() {
                         return tauri::http::Response::builder()
                             .status(206)
                             .header("Content-Type", mime)
-                            .header("Access-Control-Allow-Origin", "*")
+                            .header("Access-Control-Allow-Origin", allowed_origin)
                             .header("Content-Length", data.len().to_string())
                             .header(
                                 "Content-Range",
@@ -1155,7 +1302,7 @@ pub fn run() {
                 Ok((mime, _total_len, data)) => tauri::http::Response::builder()
                     .status(200)
                     .header("Content-Type", mime)
-                    .header("Access-Control-Allow-Origin", "*")
+                    .header("Access-Control-Allow-Origin", allowed_origin)
                     .header("Content-Length", data.len().to_string())
                     .header("Accept-Ranges", "bytes")
                     .header("Cache-Control", "no-store, no-cache, must-revalidate")
@@ -1171,6 +1318,22 @@ pub fn run() {
             use std::io::{Read, Seek, SeekFrom};
             let app = ctx.app_handle();
             let runtime = app.state::<Arc<AppRuntime>>();
+
+            let Ok(allowed_origin) = validated_webview_origin(&request) else {
+                return tauri::http::Response::builder()
+                    .status(403)
+                    .body(b"Forbidden".to_vec())
+                    .unwrap();
+            };
+
+            let raw_decoded = percent_decode_path(request.uri().path());
+            if has_path_traversal(&raw_decoded) {
+                trigger_intrusion_lockdown(app, &runtime, "Public media path traversal");
+                return tauri::http::Response::builder()
+                    .status(403)
+                    .body(b"Forbidden".to_vec())
+                    .unwrap();
+            }
 
             let raw_name = extract_blob_id(request.uri().path());
             if raw_name.is_empty() {
@@ -1209,7 +1372,7 @@ pub fn run() {
                 return tauri::http::Response::builder()
                     .status(200)
                     .header("Content-Type", mime)
-                    .header("Access-Control-Allow-Origin", "*")
+                    .header("Access-Control-Allow-Origin", allowed_origin)
                     .header("Accept-Ranges", "bytes")
                     .body(Vec::new())
                     .unwrap();
@@ -1229,7 +1392,7 @@ pub fn run() {
                         return tauri::http::Response::builder()
                             .status(206)
                             .header("Content-Type", mime)
-                            .header("Access-Control-Allow-Origin", "*")
+                            .header("Access-Control-Allow-Origin", allowed_origin)
                             .header("Content-Length", buf.len().to_string())
                             .header("Content-Range", format!("bytes {start}-{end}/{total}"))
                             .header("Accept-Ranges", "bytes")
@@ -1249,7 +1412,7 @@ pub fn run() {
                 Ok(_) => tauri::http::Response::builder()
                     .status(200)
                     .header("Content-Type", mime)
-                    .header("Access-Control-Allow-Origin", "*")
+                    .header("Access-Control-Allow-Origin", allowed_origin)
                     .header("Content-Length", buf.len().to_string())
                     .header("Accept-Ranges", "bytes")
                     .body(buf)
@@ -1369,6 +1532,9 @@ pub fn run() {
                 loop {
                     std::thread::sleep(std::time::Duration::from_millis(350));
                     tick = tick.wrapping_add(1);
+                    if is_debugger_attached() {
+                        trigger_intrusion_lockdown(&handle, &runtime_bg, "Debugger attached");
+                    }
 
                     // Keep pinned overlay notes visible even after Win+D / "Show Desktop"
                     let overlay_labels: Vec<String> = runtime_bg

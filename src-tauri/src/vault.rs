@@ -483,6 +483,17 @@ impl VaultManager {
         unwrap_dek_with_recovery_key(candidate, &rs, &ep, &rn, &rw).ok()
     }
 
+    pub fn failed_attempts_count(&self) -> u32 {
+        let Ok(guard) = self.inner.lock() else {
+            return 0;
+        };
+        Self::load_meta(&guard.data_dir)
+            .ok()
+            .flatten()
+            .map(|m| m.failed_attempts)
+            .unwrap_or(0)
+    }
+
     pub fn try_unlock(&self, passphrase: &str) -> Result<bool, String> {
         let data_dir = {
             let guard = self.inner.lock().map_err(|_| "Lock poisoned".to_string())?;
@@ -1673,21 +1684,27 @@ impl VaultManager {
     }
 }
 
-fn default_public_welcome(lang: &str) -> (String, String) {
+pub fn is_default_welcome_note(title: &str) -> bool {
+    title == "Bem-vindo ao LockPad"
+        || title == "Welcome to LockPad"
+        || title == "Bienvenido a LockPad"
+}
+
+pub fn default_public_welcome(lang: &str) -> (String, String) {
     match lang {
         "en" => (
             "Welcome to LockPad".to_string(),
-            "Your quick sticky notes stay here.\n\nTip: set your secret passphrase in Settings to unlock your encrypted vault by typing the phrase directly inside any note."
+            "Your quick sticky notes stay here.\n\nTip: set your master password or passphrase in Settings to unlock your encrypted vault by typing it directly inside any note."
                 .to_string(),
         ),
         "es" => (
             "Bienvenido a LockPad".to_string(),
-            "Tus notas rápidas quedan aquí.\n\nConsejo: configura tu frase clave en Configuración para desbloquear tu bóveda cifrada escribiéndola directamente en una nota."
+            "Tus notas rápidas quedan aquí.\n\nConsejo: configura tu contraseña o frase maestra en Configuración para desbloquear tu bóveda cifrada escribiéndola directamente en una nota."
                 .to_string(),
         ),
         _ => (
             "Bem-vindo ao LockPad".to_string(),
-            "Suas anotações rápidas ficam aqui.\n\nDica: configure sua frase-chave nas Configurações para desbloquear seu cofre criptografado digitando a frase direto em uma nota."
+            "Suas anotações rápidas ficam aqui.\n\nDica: configure sua senha ou frase mestre nas Configurações para desbloquear seu cofre criptografado digitando a frase direto em uma nota."
                 .to_string(),
         ),
     }
@@ -1993,10 +2010,15 @@ mod tests {
 
         // Test onboarding recovery key safeguard flow + localized welcome notes + AppData protection
         let rec_key = VaultManager::generate_recovery_key();
+        let (_, pt_body) = default_public_welcome("pt");
+        assert!(pt_body.contains("senha ou frase mestre"));
+        let (_, es_body) = default_public_welcome("es");
+        assert!(es_body.contains("contraseña o frase maestra"));
         let mut store = vm.complete_onboarding(&rec_key, "en").unwrap();
         assert!(store.preferences.onboarding_completed);
         assert!(store.preferences.recovery_pubkey.is_some());
         assert_eq!(store.notes[0].title, "Welcome to LockPad");
+        assert!(store.notes[0].content.contains("master password or passphrase"));
 
         // Saving public notes in-place continues working while Windows NTFS (DE) blocks external delete
         store.notes[0].title = "Updated".to_string();

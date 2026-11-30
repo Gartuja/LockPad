@@ -1,52 +1,128 @@
-# LockPad
+<div align="center">
 
-**LockPad** is a desktop sticky notes application with a **encrypted vault** hidden behind a discreet passphrase trigger. Built with **React + TypeScript + Tauri v2 (Rust)**, it looks and behaves like a clean glassmorphic sticky-notes app while protecting private notes, images, videos, and entire folder trees with modern authenticated cryptography.
+<img src="src-tauri/icons/128x128@2x.png" alt="LockPad Logo" width="110" />
+
+# LockPad
 
 ---
 
-## Features
+**Suas anotações rápidas, arquivos privados e chat criptografado em um só lugar.**
 
-### Sticky Notes & Desktop Experience
-- **Light & Dark Themes**: Translucent glassmorphic interface with instant switching between Dark and Light modes.
-- **Rich Notes & Checklists**: Write formatted notes (`Bold`, `Italic`, `Strikethrough`, `Underline`) or convert any note into an interactive To-Do checklist.
-- **Full Per-Note Customization**:
-  - **10 Color Themes**: Full-card color tinting with matching accent strips across both Dark and Light modes.
-  - **15 Font Styles**: Visual font selector rendered in each typeface with Windows & Linux font fallbacks.
-  - **Adjustable Text Size**: Per-note font sizing from `11px` to `26px` (`AA`).
-  - **Custom Image & GIF Backgrounds**: Personalize any note with `JPEG`, `PNG`, or animated `GIF` backgrounds with automatic readability scrims.
-  - **File & Media Attachments on Any Note (Normal & Vault)**: Attach images, GIFs, videos, audio clips, and arbitrary documents directly to both regular sticky notes and encrypted vault sticky notes (stored as XChaCha20-Poly1305 encrypted blobs inside the vault) with inline playback/preview and export.
-- **Floating Notes, Always-On-Top Overlay & Desktop Widget Mode**:
-  - Drag any note outside the main LockPad window (or click detach) to float it independently on your desktop with real-time sync.
-  - Pin any note as an **Always-On-Top Overlay** — protected against Windows **"Show Desktop" (`Win+D`)** so pinned notes remain visible.
-  - Or switch a note to **Desktop Widget Mode (Rainmeter-style)** so it sits directly on the desktop behind open application windows while staying visible after `Win+D`.
-- **Protected Vault Folder & Executable Deletion Lock**:
-  - Active vault folders (`vault/`) are marked hidden/system with Windows NTFS `(DE)` deny permissions and a locked `.lockpad.guard` file handle while running.
-  - The LockPad executable is also protected against accidental/unauthorized deletion or moving to the Recycle Bin until authenticated with your vault passphrase or 24-character recovery key.
-- **End-to-End Encrypted P2P Sharing & Chat**:
-  - Connect two LockPad computers over the **Internet (Zero-Config Room Code `LP-XXXX-YYYY` via WebRTC DataChannel & blind E2EE signaling)** or over LAN, VPN (Tailscale, ZeroTier, Radmin), and direct `IP:Port#PIN` with automatic LAN beacon discovery.
-  - Ephemeral **X25519** key exchange + **SHA-256** transcript binding + **6-digit SAS** fingerprint verification + **XChaCha20-Poly1305** encrypted packets with monotonic sequence AAD.
-  - Real-time RAM-only **encrypted chat**, plus chunked encrypted transfer of **normal notes, secret vault notes, vault files, and local files**. Recipients choose on arrival whether to save into a **Normal Note**, stream directly **RAM-to-Vault** (`XChaCha20-Poly1305`), or export to a folder.
-- **System Tray & Safe Exit**:
-  - Minimize sends LockPad to the system tray (notification area).
-  - Closing the main window prompts for confirmation before exiting and locks the vault.
+Notas adesivas flutuantes para **Windows** e **Linux** com cofre criptografado oculto, widget estilo Rainmeter na área de trabalho e compartilhamento P2P ponta a ponta pela Internet ou rede local. **100% local-first, código aberto, sem contas e sem servidores na nuvem.**
 
-### Stealth Encrypted Vault & Security Architecture
-- **Discreet Passphrase Trigger**:
-  - Set up a master passphrase in **Settings** — it is never stored on disk.
-  - Type your passphrase directly into any regular sticky note (desktop or main window) or press `Ctrl+Shift+K` to unlock the hidden **LockPad Vault**.
-  - On match, the passphrase text is immediately stripped from the public note before persistence.
-- **Modern Cryptography (Rust Native)**:
-  - **Key Derivation**: **Argon2id** (`64 MiB` memory, `3` iterations, `4` lanes) with a 32-byte random salt to derive a KEK wrapping a random 256-bit Data Encryption Key (DEK).
-  - **Authenticated Encryption**: **XChaCha20-Poly1305** with unique 192-bit nonces and Associated Authenticated Data (AAD) for `vault.meta`, `manifest.enc`, and every file chunk.
-  - **Memory Hygiene**: Keys and plaintext passphrases are wrapped in `Zeroizing` and wiped from RAM when locking (`Ctrl+Shift+L`), on auto-lock timeout, or on exit.
-  - **Brute-Force Resistance**: Exponential lockout delays after repeated failed explicit attempts plus rate-limiting on the stealth trigger.
+[![Download](https://img.shields.io/badge/download-v2.2.3-e65c3a?style=flat-square)](https://github.com/Gartuja/LockPad/releases/latest)
+[![Platforms](https://img.shields.io/badge/plataforma-Windows%20%7C%20Linux-3b82f6?style=flat-square)](https://github.com/Gartuja/LockPad/releases/latest)
+[![Criptografia](https://img.shields.io/badge/criptografia-Argon2id%20%2B%20XChaCha20--Poly1305-10b981?style=flat-square)](#níveis-de-segurança-e-arquitetura-criptográfica)
+[![Licença](https://img.shields.io/badge/licença-MIT-6366f1?style=flat-square)](LICENSE)
 
-## Building from Source
+<a href="https://buymeacoffee.com/gartuja" target="_blank">
+  <img src="https://img.shields.io/badge/☕_Me_pague_um_café-Buy_Me_a_Coffee-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=000000" alt="Buy Me A Coffee" height="40" />
+</a>
 
-### Prerequisites
-- **Common**: Node.js 20+, Rust toolchain (`stable`)
-- **Windows**: Microsoft Edge WebView2 Runtime
-- **Linux (Debian / Ubuntu)**:
+<br/><br/>
+
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/lockpad-main.jpg" alt="Tela Principal do LockPad" width="260" /><br/>
+      <sub><b>Tela Principal & Notas Rápidas</b></sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/lockpad-share.jpg" alt="Compartilhamento e Chat Privado" width="260" /><br/>
+      <sub><b>Compartilhamento & Chat Privado P2P</b></sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/lockpad-settings.jpg" alt="Configurações e Segurança do Cofre" width="260" /><br/>
+      <sub><b>Configurações, Idioma & Segurança</b></sub>
+    </td>
+  </tr>
+</table>
+
+</div>
+
+---
+
+## O que o LockPad faz
+
+O **LockPad** foi projetado para parecer um bloco de notas adesivas moderno e leve no dia a dia, mas escondendo um **cofre criptografado de nível profissional** e um **sistema completo de transferência P2P e chat privado** sem depender de nenhum servidor de terceiros para guardar seus dados.
+
+### 1. Notas Adesivas, Mídia e Organização
+- **Temas Claro e Escuro em Português, Inglês e Espanhol:** Interface translúcida com troca instantânea de idioma (`Português`, `English`, `Español`) e tema (`Claro` / `Escuro`).
+- **Notas Ricas & Checklists Interativas:** Formatação com **Negrito**, *Itálico*, ~~Riscado~~ e <u>Sublinhado</u> tanto em texto livre quanto dentro de itens de lista de tarefas (`Checklists`).
+- **Personalização Completa por Nota:**
+  - **10 paletas de cores**, **15 estilos de fontes** (alinhadas e com fallback nativo para Windows e Linux) e tamanho de fonte ajustável (`11px` a `26px`).
+  - **Plano de fundo personalizado:** Defina imagens (`JPEG`, `PNG`) ou **GIFs animados** como papel de parede de qualquer nota.
+  - **Anexos de Qualquer Arquivo (Notas Normais e Cofre):** Anexe fotos, GIFs, vídeos (`.mp4`), áudios (`.mp3`) e documentos diretamente dentro de qualquer nota com player embutido e exportação segura.
+
+### 2. Notas Flutuantes, Overlay & Widget Estilo Rainmeter
+- **Soltar na Área de Trabalho:** Arraste ou destaque qualquer nota para transformá-la em uma janela independente com sincronização em tempo real.
+- **Modo Overlay (Sempre no Topo):** Fixa a nota acima de outros programas e protege contra o comando `Win+D` ("Mostrar Área de Trabalho") do Windows.
+- **Modo Widget na Área de Trabalho (Estilo Rainmeter):** Mantém a nota fixada diretamente no papel de parede, atrás dos aplicativos abertos, permanecendo visível após `Win+D`.
+
+### 3. Compartilhamento e Chat Privado P2P (Internet e Rede Local)
+- **Sala Online pela Internet (Zero Config):** Crie uma sala com código único (`LP-XXXX-YYYY`) sem precisar abrir portas no roteador nem expor seu IP manualmente. A conexão fecha túnel direto P2P via **WebRTC** com sinalização cega criptografada.
+- **Rede Local / VPN (`LAN`):** Descoberta automática na rede local via beacon UDP e suporte direto para VPNs (`Tailscale`, `Radmin VPN`, `ZeroTier`) usando `IP:Porta#PIN`.
+- **Reconexão Automática & Indicador Persistente:** Se você fechar a janela do chat enquanto espera alguém entrar, a barra inferior mostra o status `Aguardando conexão`; se a internet oscilar no meio de um envio, o LockPad tenta reconectar automaticamente na mesma sala.
+- **Chat Privado & Envio de Notas/Arquivos:** Troque mensagens em tempo real e envie arquivos locais, notas normais, notas secretas do cofre ou arquivos do cofre com escolha no destino (**Salvar em Nota Normal**, **Salvar Criptografado no Cofre** ou **Exportar para Pasta**).
+- **Histórico Criptografado de Conversas:** Conversas e arquivos compartilhados ficam salvos localmente em formato criptografado, permitindo consultar ou excluir permanentemente conversas antigas a qualquer momento.
+
+### 4. Atualizador Automático e Versão Portátil / Instalador
+- Disponível como **versão portátil** (`LockPad.exe` + `WebView2Loader.dll`), **instalador Windows** (`setup.exe`) e pacotes nativos Linux (**`.AppImage`**, **`.deb`** e **`.zip`**), com verificação automática de atualizações direto do GitHub oficial.
+
+---
+
+## Níveis de Segurança e Arquitetura Criptográfica
+
+O LockPad foi construído em **Rust nativo** com foco em resistência contra acesso físico indevido, análise de memória, captura de tela e ataques de força bruta:
+
+| Camada | Tecnologia Aplicada | Proteção Oferecida |
+| :--- | :--- | :--- |
+| **Derivação de Chave** | **Argon2id** (`64 MiB` RAM, `3` iterações, `4` threads, salt de `256 bits`) | Impede ataques rápidos de força bruta por GPU/ASIC contra a senha ou frase mestre. |
+| **Criptografia de Arquivos & Cofre** | **XChaCha20-Poly1305 (AEAD)** em blocos de `256 KiB` | Criptografia autenticada com nonce de `192 bits` e AAD único por arquivo/chunk (`blob_id:chunk_idx`), impedindo adulteração ou reordenação. |
+| **Chave Mestra & Recuperação** | DEK aleatória de `256 bits` + Chave de Recuperação `X25519` de 24 caracteres | A chave privada de recuperação nunca é armazenada no disco; o cofre guarda apenas a chave pública efêmera vinculada à DEK. |
+| **Gatilho Discreto (Stealth)** | Entrada silenciosa por digitação em qualquer nota ou `Ctrl+Shift+K` | O cofre permanece invisível para terceiros. Ao reconhecer a senha mestre na nota pública, a frase é removida instantaneamente antes de gravar no disco. |
+| **Higiene de Memória RAM** | `Zeroizing` + Bloqueio Automático por Inatividade | Chaves, senhas e arquivos descriptografados são limpos da RAM ao bloquear (`Ctrl+Shift+L`), ao atingir o tempo limite ou ao fechar o aplicativo. |
+| **P2P Ponta a Ponta (E2EE)** | **X25519** + Transcript `SHA-256` + Código **SAS** de 6 dígitos + **XChaCha20-Poly1305** | Chaves efêmeras por sessão com verificação visual SAS contra ataques Man-in-the-Middle (MitM) e contador sequencial anti-replay. |
+| **Histórico Chat em Disco** | **Windows DPAPI** (`CryptProtectData`) + `XChaCha20-Poly1305` (Windows) / Permissão `0600` (Linux) | Mensagens e anexos salvos ficam criptografados em repouso vinculados à conta do usuário no sistema. |
+| **Anti-Captura de Tela** | API nativa Windows (`SetWindowDisplayAffinity` `WDA_EXCLUDEFROMCAPTURE`) | Oculta o conteúdo do cofre em capturas de tela, gravações e transmissões enquanto o modo Anti-Captura estiver ativo. |
+| **Trava Anti-Exclusão & Portátil** | Atributos `Hidden + System`, handle bloqueado (`.lockpad.guard`) e ACL NTFS `(DE)` | Impede a exclusão acidental ou maliciosa da pasta `AppData`, dos arquivos do cofre e do executável portátil até autenticação com a senha ou chave de recuperação. |
+| **Defesa Ativa Anti-Intrusão** | Detecção de Depurador (`IsDebuggerPresent` / `TracerPid`), bloqueio de Path Traversal, CORS estrito e limite de força bruta | Em builds de lançamento, tentativas explícitas de invasão (força bruta repetida, adulteração criptográfica, injeção de caminho ou depuração em memória) bloqueiam o cofre, limpam a RAM, exibem **"Aqui Não Camarada"** e desligam a máquina. |
+| **Destruição Segura (Shredding)** | Sobrescrita em 2 passos (bytes aleatórios + zeros + `sync_all`) | Ao deletar notas, conversas ou destruir o cofre, os dados são sobrescritos fisicamente antes da remoção. |
+| **Segurança da Interface** | **CSP** restritiva (`script-src 'self'; object-src 'none'`) + Sanitização HTML AST | Bloqueia qualquer execução de script remoto ou injeção XSS em notas e mensagens P2P. |
+
+---
+
+## Benefícios
+
+- **Zero Nuvem, Zero Rastreamento:** Seus segredos nunca saem do seu computador, exceto quando você compartilha diretamente ponto a ponto com alguém de sua confiança.
+- **Discrição Total no Dia a Dia:** Para quem olha de fora, é apenas um aplicativo elegante de post-its na área de trabalho — só quem conhece a senha ou frase mestre acessa o cofre oculto.
+- **Pronto para Uso em Qualquer PC:** Leve na pasta como versão portátil protegida ou instale no sistema com menu de bandeja discreto (`Abrir LockPad` / `Fechar LockPad`).
+- **Compartilhamento Direto sem Intermediários:** Envie fotos, vídeos, áudios, documentos ou notas inteiras criptografadas para o cofre de outro computador em segundos.
+
+---
+
+## Download
+
+Baixe a versão mais recente para **Windows** (`LockPad-v2.2.3-win64.zip` portátil + instalador ou `LockPad_2.2.3_x64-setup.exe`) ou **Linux** (`.AppImage`, `.deb`, `.zip`) diretamente na página de releases:
+
+- [Releases Oficiais no GitHub](https://github.com/Gartuja/LockPad/releases/latest)
+
+---
+
+## Compilação a partir do Código-Fonte
+
+### Pré-requisitos
+- **Comum:** Node.js 20+, Rust (`stable`)
+- **Windows:** Microsoft Edge WebView2 Runtime
+- **Linux (Debian / Ubuntu):**
   ```bash
   sudo apt-get update
   sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+  ```
+
+### Desenvolvimento e Build
+```bash
+npm install
+cargo test --manifest-path src-tauri/Cargo.toml
+npx tauri build
+```
