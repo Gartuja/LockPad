@@ -137,10 +137,16 @@ export const api = {
     }),
   p2pDisconnect: (clearHistory: boolean) =>
     invoke<P2pSnapshot>("p2p_disconnect", { clearHistory }),
-  p2pStartOnlineHost: (deviceName?: string) =>
-    invoke<P2pSnapshot>("p2p_start_online_host", { deviceName }),
+  p2pStartOnlineHost: (deviceName?: string, existingRoom?: string) =>
+    invoke<P2pSnapshot>("p2p_start_online_host", { deviceName, existingRoom }),
   p2pStartOnlineConnect: (roomCode: string, deviceName?: string) =>
     invoke<P2pSnapshot>("p2p_start_online_connect", { roomCode, deviceName }),
+  p2pMarkReconnecting: () => invoke<P2pSnapshot>("p2p_mark_reconnecting"),
+  p2pWebrtcDropFallback: (wasHost: boolean, error: string) =>
+    invoke<void>("p2p_webrtc_drop_fallback", { wasHost, error }),
+  p2pDismissReconnect: () => invoke<P2pSnapshot>("p2p_dismiss_reconnect"),
+  p2pDeleteConversation: (convId: string) =>
+    invoke<P2pSnapshot>("p2p_delete_conversation", { convId }),
   p2pSignalPost: (roomCode: string, role: string, payloadJson: string) =>
     invoke<void>("p2p_signal_post", { roomCode, role, payloadJson }),
   p2pSignalPoll: (roomCode: string, expectedRole: string, seenIds: string[]) =>

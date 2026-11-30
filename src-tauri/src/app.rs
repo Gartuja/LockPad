@@ -779,9 +779,10 @@ fn p2p_disconnect(clear_history: bool, state: State<Arc<AppRuntime>>) -> P2pSnap
 #[tauri::command]
 fn p2p_start_online_host(
     device_name: Option<String>,
+    existing_room: Option<String>,
     state: State<Arc<AppRuntime>>,
 ) -> P2pSnapshot {
-    state.p2p.start_online_host(device_name)
+    state.p2p.start_online_host(device_name, existing_room)
 }
 
 #[tauri::command]
@@ -791,6 +792,26 @@ fn p2p_start_online_connect(
     state: State<Arc<AppRuntime>>,
 ) -> Result<P2pSnapshot, String> {
     state.p2p.start_online_connect(room_code, device_name)
+}
+
+#[tauri::command]
+fn p2p_mark_reconnecting(state: State<Arc<AppRuntime>>) -> P2pSnapshot {
+    state.p2p.mark_reconnecting()
+}
+
+#[tauri::command]
+fn p2p_webrtc_drop_fallback(was_host: bool, error: String, state: State<Arc<AppRuntime>>) {
+    state.p2p.webrtc_drop_fallback(was_host, error);
+}
+
+#[tauri::command]
+fn p2p_dismiss_reconnect(state: State<Arc<AppRuntime>>) -> P2pSnapshot {
+    state.p2p.dismiss_reconnect_prompt()
+}
+
+#[tauri::command]
+fn p2p_delete_conversation(conv_id: String, state: State<Arc<AppRuntime>>) -> P2pSnapshot {
+    state.p2p.delete_conversation(conv_id)
 }
 
 #[tauri::command]
@@ -909,6 +930,9 @@ fn verify_and_destroy_vault(
     state
         .vault
         .verify_and_destroy_vault(&pass, confirmed, also_wipe_public)?;
+    if also_wipe_public {
+        state.p2p.wipe_all_history();
+    }
     close_vault_popouts(&app);
     if let Ok(mut overlays) = state.pinned_overlays.lock() {
         overlays.retain(|l| !l.starts_with("note-vault-"));
@@ -1459,6 +1483,10 @@ pub fn run() {
             p2p_disconnect,
             p2p_start_online_host,
             p2p_start_online_connect,
+            p2p_mark_reconnecting,
+            p2p_webrtc_drop_fallback,
+            p2p_dismiss_reconnect,
+            p2p_delete_conversation,
             p2p_signal_post,
             p2p_signal_poll,
             p2p_webrtc_channel_open,

@@ -1,6 +1,8 @@
-use crate::crypto::{decrypt_aead, encrypt_aead, random_bytes, CHUNK_SIZE};
+use crate::crypto::{
+    atomic_write, decrypt_aead, encrypt_aead, random_bytes, shred_file, CHUNK_SIZE,
+};
 use crate::models::{ChecklistItem, StickyNote, VaultManifest};
-use crate::vault::{classify_mime, sanitize_filename, VaultManager};
+use crate::vault::{apply_vault_fs_protection, classify_mime, sanitize_filename, VaultManager};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -9,7 +11,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
@@ -22,7 +24,7 @@ use zeroize::Zeroizing;
 pub const P2P_DEFAULT_PORT: u16 = 47382;
 pub const P2P_DISCOVERY_PORT: u16 = 47383;
 const P2P_MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
-const WEBRTC_CHUNK_SIZE: usize = 64 * 1024;
+const WEBRTC_CHUNK_SIZE: usize = 32 * 1024;
 const P2P_MAX_INCOMING_BYTES: u64 = 512 * 1024 * 1024;
 const PIN_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
@@ -81,8 +83,20 @@ pub struct DiscoveredPeer {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedP2pConversation {
+    pub id: String,
+    pub peer_name: String,
+    pub last_room_code: String,
+    pub mode: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub messages: Vec<P2pChatMessage>,
+    pub transfers: Vec<P2pTransferItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct P2pSnapshot {
-    pub status: String, // "idle" | "hosting" | "connecting" | "connected"
+    pub status: String, // "idle" | "hosting" | "connecting" | "reconnecting" | "connected"
     pub mode: String,   // "online" | "lan"
     pub device_name: String,
     pub port: u16,
@@ -91,9 +105,12 @@ pub struct P2pSnapshot {
     pub peer_name: Option<String>,
     pub sas_code: Option<String>,
     pub error: Option<String>,
+    pub reconnect_prompt_room: Option<String>,
+    pub reconnect_prompt_is_host: bool,
     pub discovered_peers: Vec<DiscoveredPeer>,
     pub messages: Vec<P2pChatMessage>,
     pub transfers: Vec<P2pTransferItem>,
+    pub conversations: Vec<SavedP2pConversation>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -227,11 +244,17 @@ struct P2pInner {
     peer_name: Option<String>,
     sas_code: Option<String>,
     error: Option<String>,
+    reconnect_prompt_room: Option<String>,
+    reconnect_prompt_is_host: bool,
     failed_auth_attempts: u32,
     discovered: HashMap<String, DiscoveredPeer>,
     messages: Vec<P2pChatMessage>,
     transfers: Vec<P2pTransferItem>,
     incoming_blobs: HashMap<String, IncomingBlob>,
+    conversations: Vec<SavedP2pConversation>,
+    current_conv_id: Option<String>,
+    hist_dir: PathBuf,
+    hist_key: Option<Zeroizing<[u8; 32]>>,
     session_stop: Option<Arc<AtomicBool>>,
     out_tx: Option<Sender<OutCommand>>,
     discovery_stop: Option<Arc<AtomicBool>>,
@@ -685,8 +708,251 @@ fn read_encrypted_frame(
     open_encrypted_packet(key, seq, &raw)
 }
 
+#[cfg(target_os = "windows")]
+fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: plain.len() as u32,
+        pbData: plain.as_ptr() as *mut u8,
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptProtectData(
+            &in_blob,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    if ok == 0 || out_blob.pbData.is_null() {
+        return Err("DPAPI protect failed".to_string());
+    }
+    let slice = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
+    let res = slice.to_vec();
+    unsafe {
+        LocalFree(out_blob.pbData as *mut _);
+    }
+    Ok(res)
+}
+
+#[cfg(target_os = "windows")]
+fn dpapi_unprotect(cipher: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: cipher.len() as u32,
+        pbData: cipher.as_ptr() as *mut u8,
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptUnprotectData(
+            &in_blob,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    if ok == 0 || out_blob.pbData.is_null() {
+        return Err("DPAPI unprotect failed".to_string());
+    }
+    let slice = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
+    let res = Zeroizing::new(slice.to_vec());
+    unsafe {
+        LocalFree(out_blob.pbData as *mut _);
+    }
+    Ok(res)
+}
+
+fn ensure_history_key(hist_dir: &Path) -> Option<Zeroizing<[u8; 32]>> {
+    let _ = fs::create_dir_all(hist_dir.join("blobs"));
+    if !cfg!(test) {
+        apply_vault_fs_protection(hist_dir, false);
+    }
+    let key_path = hist_dir.join("p2p.key");
+    if key_path.is_file() {
+        let raw = fs::read(&key_path).ok()?;
+        #[cfg(target_os = "windows")]
+        {
+            if let Ok(unsealed) = dpapi_unprotect(&raw) {
+                if unsealed.len() == 32 {
+                    let mut arr = [0u8; 32];
+                    arr.copy_from_slice(&unsealed);
+                    return Some(Zeroizing::new(arr));
+                }
+            }
+            return None;
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            if raw.len() == 32 {
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&raw);
+                return Some(Zeroizing::new(arr));
+            }
+            return None;
+        }
+    }
+
+    let key = random_bytes::<32>();
+    #[cfg(target_os = "windows")]
+    {
+        let sealed = dpapi_protect(&key).ok()?;
+        atomic_write(&key_path, &sealed).ok()?;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        atomic_write(&key_path, &key).ok()?;
+        let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
+    }
+    Some(Zeroizing::new(key))
+}
+
+fn load_encrypted_history(hist_dir: &Path, key: &[u8; 32]) -> Vec<SavedP2pConversation> {
+    let path = hist_dir.join("history.enc");
+    let Ok(raw) = fs::read(&path) else {
+        return Vec::new();
+    };
+    if raw.len() < 24 + 16 {
+        return Vec::new();
+    }
+    let mut nonce = [0u8; 24];
+    nonce.copy_from_slice(&raw[..24]);
+    let Ok(pt) = decrypt_aead(key, &nonce, &raw[24..], b"LP2P-HISTORY-V1") else {
+        return Vec::new();
+    };
+    serde_json::from_slice::<Vec<SavedP2pConversation>>(&pt).unwrap_or_default()
+}
+
+fn save_encrypted_history(
+    hist_dir: &Path,
+    key: &[u8; 32],
+    convs: &[SavedP2pConversation],
+) -> Result<(), String> {
+    let _ = fs::create_dir_all(hist_dir);
+    let json = serde_json::to_vec(convs).map_err(|e| e.to_string())?;
+    let nonce = random_bytes::<24>();
+    let ct = encrypt_aead(key, &nonce, &json, b"LP2P-HISTORY-V1")?;
+    let mut out = Vec::with_capacity(24 + ct.len());
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ct);
+    atomic_write(&hist_dir.join("history.enc"), &out)?;
+    if !cfg!(test) {
+        apply_vault_fs_protection(hist_dir, false);
+    }
+    Ok(())
+}
+
+fn store_encrypted_blob(hist_dir: &Path, key: &[u8; 32], blob_id: &str, data: &[u8]) -> Result<(), String> {
+    let blobs_dir = hist_dir.join("blobs");
+    fs::create_dir_all(&blobs_dir).map_err(|e| e.to_string())?;
+    let safe_id = sanitize_filename(blob_id);
+    let aad = format!("LP2P-BLOB-V1|{safe_id}");
+    let nonce = random_bytes::<24>();
+    let ct = encrypt_aead(key, &nonce, data, aad.as_bytes())?;
+    let mut out = Vec::with_capacity(24 + ct.len());
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ct);
+    atomic_write(&blobs_dir.join(format!("{safe_id}.enc")), &out)
+}
+
+fn read_encrypted_blob(
+    hist_dir: &Path,
+    key: &[u8; 32],
+    blob_id: &str,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    let safe_id = sanitize_filename(blob_id);
+    let path = hist_dir.join("blobs").join(format!("{safe_id}.enc"));
+    let raw = fs::read(&path).map_err(|e| format!("Arquivo criptografado indisponível no histórico: {e}"))?;
+    if raw.len() < 24 + 16 {
+        return Err("Blob do histórico inválido.".to_string());
+    }
+    let mut nonce = [0u8; 24];
+    nonce.copy_from_slice(&raw[..24]);
+    let aad = format!("LP2P-BLOB-V1|{safe_id}");
+    decrypt_aead(key, &nonce, &raw[24..], aad.as_bytes())
+}
+
+fn shred_encrypted_blob(hist_dir: &Path, blob_id: &str) {
+    let safe_id = sanitize_filename(blob_id);
+    let path = hist_dir.join("blobs").join(format!("{safe_id}.enc"));
+    if path.exists() {
+        let _ = shred_file(&path);
+    }
+}
+
+fn persist_active_conversation_locked(g: &mut P2pInner) {
+    let Some(ref conv_id) = g.current_conv_id else {
+        return;
+    };
+    if g.messages.is_empty() && g.transfers.is_empty() && g.peer_name.is_none() {
+        return;
+    }
+    let now = Utc::now().to_rfc3339();
+    let peer = g
+        .peer_name
+        .clone()
+        .unwrap_or_else(|| "Peer".to_string());
+    if let Some(pos) = g.conversations.iter().position(|c| &c.id == conv_id) {
+        let c = &mut g.conversations[pos];
+        c.peer_name = peer;
+        c.last_room_code = g.pairing_code.clone();
+        c.mode = g.mode.clone();
+        c.updated_at = now;
+        c.messages = g.messages.clone();
+        c.transfers = g.transfers.clone();
+    } else {
+        g.conversations.insert(
+            0,
+            SavedP2pConversation {
+                id: conv_id.clone(),
+                peer_name: peer,
+                last_room_code: g.pairing_code.clone(),
+                mode: g.mode.clone(),
+                created_at: now.clone(),
+                updated_at: now,
+                messages: g.messages.clone(),
+                transfers: g.transfers.clone(),
+            },
+        );
+    }
+    g.conversations
+        .sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    if let Some(ref key) = g.hist_key {
+        let _ = save_encrypted_history(&g.hist_dir, key, &g.conversations);
+    }
+}
+
 impl P2pManager {
     pub fn new(vault: Arc<VaultManager>) -> Arc<Self> {
+        let hist_dir = {
+            let vg = vault.inner.lock().unwrap();
+            vg.data_dir.join("p2p_history")
+        };
+        let hist_key = ensure_history_key(&hist_dir);
+        let mut conversations = hist_key
+            .as_ref()
+            .map(|k| load_encrypted_history(&hist_dir, k))
+            .unwrap_or_default();
+        conversations.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+
         Arc::new(Self {
             vault,
             inner: Mutex::new(P2pInner {
@@ -700,11 +966,17 @@ impl P2pManager {
                 peer_name: None,
                 sas_code: None,
                 error: None,
+                reconnect_prompt_room: None,
+                reconnect_prompt_is_host: false,
                 failed_auth_attempts: 0,
                 discovered: HashMap::new(),
                 messages: Vec::new(),
                 transfers: Vec::new(),
                 incoming_blobs: HashMap::new(),
+                conversations,
+                current_conv_id: None,
+                hist_dir,
+                hist_key,
                 session_stop: None,
                 out_tx: None,
                 discovery_stop: None,
@@ -738,9 +1010,12 @@ impl P2pManager {
             peer_name: g.peer_name.clone(),
             sas_code: g.sas_code.clone(),
             error: g.error.clone(),
+            reconnect_prompt_room: g.reconnect_prompt_room.clone(),
+            reconnect_prompt_is_host: g.reconnect_prompt_is_host,
             discovered_peers: g.discovered.values().cloned().collect(),
             messages: g.messages.clone(),
             transfers: g.transfers.clone(),
+            conversations: g.conversations.clone(),
         }
     }
 
@@ -847,6 +1122,7 @@ impl P2pManager {
     pub fn stop_session(self: &Arc<Self>, clear_history: bool) {
         let out_tx = {
             let mut g = self.inner.lock().unwrap();
+            persist_active_conversation_locked(&mut g);
             if let Some(stop) = g.session_stop.take() {
                 stop.store(true, Ordering::Relaxed);
             }
@@ -856,11 +1132,13 @@ impl P2pManager {
             g.peer_name = None;
             g.sas_code = None;
             g.error = None;
+            g.reconnect_prompt_room = None;
             g.failed_auth_attempts = 0;
             if clear_history {
                 g.messages.clear();
                 g.transfers.clear();
                 g.incoming_blobs.clear();
+                g.current_conv_id = None;
             }
             tx
         };
@@ -875,7 +1153,7 @@ impl P2pManager {
         device_name: Option<String>,
         preferred_port: Option<u16>,
     ) -> Result<P2pSnapshot, String> {
-        self.stop_session(false);
+        self.stop_session(true);
         self.ensure_lan_discovery();
 
         let requested = preferred_port.unwrap_or(P2P_DEFAULT_PORT);
@@ -985,7 +1263,7 @@ impl P2pManager {
             return Err("Informe o código de pareamento.".to_string());
         }
 
-        self.stop_session(false);
+        self.stop_session(true);
         let stop = Arc::new(AtomicBool::new(false));
         let my_name = {
             let mut g = self.inner.lock().unwrap();
@@ -1099,12 +1377,26 @@ impl P2pManager {
 
         {
             let mut g = self.inner.lock().unwrap();
+            if g.current_conv_id.is_none() {
+                let conv_id = g
+                    .conversations
+                    .iter()
+                    .find(|c| {
+                        !g.pairing_code.is_empty()
+                            && c.last_room_code.eq_ignore_ascii_case(&g.pairing_code)
+                    })
+                    .map(|c| c.id.clone())
+                    .unwrap_or_else(|| Uuid::new_v4().to_string());
+                g.current_conv_id = Some(conv_id);
+            }
             g.status = "connected".to_string();
             g.peer_name = Some(peer_name.clone());
             g.sas_code = Some(sas);
             g.error = None;
+            g.reconnect_prompt_room = None;
             g.failed_auth_attempts = 0;
             g.out_tx = Some(out_tx);
+            persist_active_conversation_locked(&mut g);
         }
         self.emit_update();
 
@@ -1263,6 +1555,7 @@ impl P2pManager {
                         text: msg.text,
                         timestamp: msg.timestamp,
                     });
+                    persist_active_conversation_locked(&mut g);
                     drop(g);
                     self.emit_update();
                 }
@@ -1291,6 +1584,7 @@ impl P2pManager {
                             saved_to: None,
                         },
                     );
+                    persist_active_conversation_locked(&mut g);
                     drop(g);
                     self.emit_update();
                 }
@@ -1381,11 +1675,14 @@ impl P2pManager {
             FRAME_FILE_END => {
                 if let Ok(end) = serde_json::from_slice::<WireFileEndPayload>(body) {
                     let mut g = self.inner.lock().unwrap();
-                    if let Some(tid) = g
+                    let blob_snapshot = g
                         .incoming_blobs
                         .get(&end.id)
-                        .map(|b| b.note_transfer_id.clone())
-                    {
+                        .map(|b| (b.note_transfer_id.clone(), b.data.clone()));
+                    if let Some((tid, raw_bytes)) = blob_snapshot {
+                        if let Some(ref key) = g.hist_key {
+                            let _ = store_encrypted_blob(&g.hist_dir, key, &end.id, &raw_bytes);
+                        }
                         let all_done = g
                             .transfers
                             .iter()
@@ -1404,6 +1701,7 @@ impl P2pManager {
                                 tr.done = true;
                             }
                         }
+                        persist_active_conversation_locked(&mut g);
                     }
                     drop(g);
                     self.emit_update();
@@ -1415,14 +1713,44 @@ impl P2pManager {
         Ok(true)
     }
 
-    pub fn start_online_host(self: &Arc<Self>, device_name: Option<String>) -> P2pSnapshot {
-        self.stop_session(false);
-        let code = generate_online_room_code();
+    pub fn start_online_host(
+        self: &Arc<Self>,
+        device_name: Option<String>,
+        existing_room: Option<String>,
+    ) -> P2pSnapshot {
+        let same_room = existing_room
+            .as_ref()
+            .map(|r| normalize_pairing_code(r))
+            .filter(|n| n.len() >= 6);
+        let clear_live = match &same_room {
+            Some(n) => {
+                let g = self.inner.lock().unwrap();
+                normalize_pairing_code(&g.pairing_code) != *n
+            }
+            None => true,
+        };
+        self.stop_session(clear_live);
+        let code = existing_room
+            .filter(|s| normalize_pairing_code(s).len() >= 6)
+            .map(|s| s.trim().to_uppercase())
+            .unwrap_or_else(generate_online_room_code);
         let stop = Arc::new(AtomicBool::new(false));
         {
             let mut g = self.inner.lock().unwrap();
             if let Some(n) = device_name.filter(|s| !s.trim().is_empty()) {
                 g.device_name = n.trim().chars().take(32).collect();
+            }
+            if !clear_live && g.messages.is_empty() && g.transfers.is_empty() {
+                if let Some(conv) = g
+                    .conversations
+                    .iter()
+                    .find(|c| normalize_pairing_code(&c.last_room_code) == normalize_pairing_code(&code))
+                    .cloned()
+                {
+                    g.current_conv_id = Some(conv.id);
+                    g.messages = conv.messages;
+                    g.transfers = conv.transfers;
+                }
             }
             g.mode = "online".to_string();
             g.pairing_code = code;
@@ -1430,6 +1758,7 @@ impl P2pManager {
             g.peer_name = None;
             g.sas_code = None;
             g.error = None;
+            g.reconnect_prompt_room = None;
             g.failed_auth_attempts = 0;
             g.session_stop = Some(stop);
         }
@@ -1446,19 +1775,37 @@ impl P2pManager {
         if norm.len() < 6 {
             return Err("Informe o código da sala (ex: LP-ABCD-EFGH).".to_string());
         }
-        self.stop_session(false);
+        let same_room = {
+            let g = self.inner.lock().unwrap();
+            normalize_pairing_code(&g.pairing_code) == norm
+        };
+        self.stop_session(!same_room);
         let stop = Arc::new(AtomicBool::new(false));
         {
             let mut g = self.inner.lock().unwrap();
             if let Some(n) = device_name.filter(|s| !s.trim().is_empty()) {
                 g.device_name = n.trim().chars().take(32).collect();
             }
+            let clean_code = room_code.trim().to_uppercase();
+            if same_room && g.messages.is_empty() && g.transfers.is_empty() {
+                if let Some(conv) = g
+                    .conversations
+                    .iter()
+                    .find(|c| normalize_pairing_code(&c.last_room_code) == norm)
+                    .cloned()
+                {
+                    g.current_conv_id = Some(conv.id);
+                    g.messages = conv.messages;
+                    g.transfers = conv.transfers;
+                }
+            }
             g.mode = "online".to_string();
-            g.pairing_code = room_code.trim().to_uppercase();
+            g.pairing_code = clean_code;
             g.status = "connecting".to_string();
             g.peer_name = None;
             g.sas_code = None;
             g.error = None;
+            g.reconnect_prompt_room = None;
             g.failed_auth_attempts = 0;
             g.session_stop = Some(stop);
         }
@@ -1576,12 +1923,26 @@ impl P2pManager {
                 }
                 let stop = Arc::new(AtomicBool::new(false));
                 g.session_stop = Some(stop.clone());
+                if g.current_conv_id.is_none() {
+                    let conv_id = g
+                        .conversations
+                        .iter()
+                        .find(|c| {
+                            !g.pairing_code.is_empty()
+                                && c.last_room_code.eq_ignore_ascii_case(&g.pairing_code)
+                        })
+                        .map(|c| c.id.clone())
+                        .unwrap_or_else(|| Uuid::new_v4().to_string());
+                    g.current_conv_id = Some(conv_id);
+                }
                 g.status = "connected".to_string();
                 g.peer_name = peer_name;
                 g.sas_code = sas;
                 g.error = None;
+                g.reconnect_prompt_room = None;
                 g.failed_auth_attempts = 0;
                 g.out_tx = Some(out_tx);
+                persist_active_conversation_locked(&mut g);
                 let app = g.app_handle.clone();
                 Action::ConnectedAndEmit {
                     app,
@@ -1664,6 +2025,12 @@ impl P2pManager {
                 body,
             } => {
                 if !self.handle_incoming_frame(&peer_name, ftype, &body)? {
+                    {
+                        let g = self.inner.lock().unwrap();
+                        if let Some(ref app) = g.app_handle {
+                            let _ = app.emit("p2p-clean-bye", ());
+                        }
+                    }
                     self.webrtc_channel_closed();
                 }
             }
@@ -1671,10 +2038,119 @@ impl P2pManager {
         Ok(())
     }
 
+    pub fn mark_reconnecting(self: &Arc<Self>) -> P2pSnapshot {
+        {
+            let mut g = self.inner.lock().unwrap();
+            persist_active_conversation_locked(&mut g);
+            if let Some(stop) = g.session_stop.take() {
+                stop.store(true, Ordering::Relaxed);
+            }
+            g.out_tx = None;
+            g.webrtc_session = None;
+            g.status = "reconnecting".to_string();
+            g.error = None;
+            g.reconnect_prompt_room = None;
+        }
+        self.emit_update();
+        self.snapshot()
+    }
+
+    pub fn webrtc_drop_fallback(self: &Arc<Self>, was_host: bool, err: String) {
+        {
+            let mut g = self.inner.lock().unwrap();
+            persist_active_conversation_locked(&mut g);
+            if let Some(stop) = g.session_stop.take() {
+                stop.store(true, Ordering::Relaxed);
+            }
+            g.out_tx = None;
+            g.webrtc_session = None;
+            g.status = if was_host {
+                "hosting".to_string()
+            } else {
+                "idle".to_string()
+            };
+            g.reconnect_prompt_room = if g.pairing_code.is_empty() {
+                None
+            } else {
+                Some(g.pairing_code.clone())
+            };
+            g.reconnect_prompt_is_host = was_host;
+            g.peer_name = None;
+            g.sas_code = None;
+            g.error = Some(err);
+            g.messages.clear();
+            g.transfers.clear();
+            g.incoming_blobs.clear();
+            g.current_conv_id = None;
+        }
+        self.emit_update();
+    }
+
+    pub fn dismiss_reconnect_prompt(self: &Arc<Self>) -> P2pSnapshot {
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.reconnect_prompt_room = None;
+            g.error = None;
+        }
+        self.emit_update();
+        self.snapshot()
+    }
+
+    pub fn delete_conversation(self: &Arc<Self>, conv_id: String) -> P2pSnapshot {
+        {
+            let mut g = self.inner.lock().unwrap();
+            if let Some(pos) = g.conversations.iter().position(|c| c.id == conv_id) {
+                let removed = g.conversations.remove(pos);
+                for tr in &removed.transfers {
+                    for att in &tr.attachments {
+                        shred_encrypted_blob(&g.hist_dir, &att.id);
+                    }
+                }
+                if let Some(ref key) = g.hist_key {
+                    let _ = save_encrypted_history(&g.hist_dir, key, &g.conversations);
+                }
+            }
+            if g.current_conv_id.as_deref() == Some(&conv_id) && g.status == "idle" {
+                g.messages.clear();
+                g.transfers.clear();
+                g.incoming_blobs.clear();
+                g.current_conv_id = None;
+            }
+        }
+        self.emit_update();
+        self.snapshot()
+    }
+
+    pub fn wipe_all_history(self: &Arc<Self>) {
+        {
+            let mut g = self.inner.lock().unwrap();
+            let drained: Vec<SavedP2pConversation> = g.conversations.drain(..).collect();
+            for conv in drained {
+                for tr in &conv.transfers {
+                    for att in &tr.attachments {
+                        shred_encrypted_blob(&g.hist_dir, &att.id);
+                    }
+                }
+            }
+            let hist_file = g.hist_dir.join("history.enc");
+            if hist_file.exists() {
+                let _ = shred_file(&hist_file);
+            }
+            if g.status == "idle" {
+                g.messages.clear();
+                g.transfers.clear();
+                g.incoming_blobs.clear();
+                g.current_conv_id = None;
+            }
+        }
+        self.emit_update();
+    }
+
     pub fn webrtc_channel_closed(self: &Arc<Self>) {
         let mut changed = false;
         {
             let mut g = self.inner.lock().unwrap();
+            persist_active_conversation_locked(&mut g);
             if g.mode == "online" {
                 let was_host = g
                     .webrtc_session
@@ -1706,6 +2182,7 @@ impl P2pManager {
     pub fn webrtc_set_error(self: &Arc<Self>, err: String) {
         {
             let mut g = self.inner.lock().unwrap();
+            persist_active_conversation_locked(&mut g);
             let was_host = g
                 .webrtc_session
                 .as_ref()
@@ -1813,12 +2290,40 @@ impl P2pManager {
         self.emit_update();
     }
 
+    fn archive_out_attachment(&self, spec: &OutAttachmentSpec) {
+        let (hist_dir, hist_key) = {
+            let g = self.inner.lock().unwrap();
+            (g.hist_dir.clone(), g.hist_key.clone())
+        };
+        let Some(ref key) = hist_key else {
+            return;
+        };
+        match &spec.source {
+            OutAttachmentSource::PublicFile(path) => {
+                if let Ok(bytes) = fs::read(path) {
+                    let _ = store_encrypted_blob(&hist_dir, key, &spec.id, &bytes);
+                }
+            }
+            OutAttachmentSource::VaultBlob { file_id } => {
+                if spec.size_bytes == 0 {
+                    let _ = store_encrypted_blob(&hist_dir, key, &spec.id, &[]);
+                } else if let Ok((_, _, pt)) = self
+                    .vault
+                    .read_blob_range(file_id, 0, spec.size_bytes - 1)
+                {
+                    let _ = store_encrypted_blob(&hist_dir, key, &spec.id, &pt);
+                }
+            }
+        }
+    }
+
     fn mark_transfer_done(&self, transfer_id: &str) {
         if let Ok(mut g) = self.inner.lock() {
             if let Some(tr) = g.transfers.iter_mut().find(|t| t.id == transfer_id) {
                 tr.bytes_transferred = tr.size_bytes;
                 tr.done = true;
             }
+            persist_active_conversation_locked(&mut g);
         }
         self.emit_update();
     }
@@ -1843,6 +2348,7 @@ impl P2pManager {
                 text: trimmed.clone(),
                 timestamp: ts.clone(),
             });
+            persist_active_conversation_locked(&mut g);
             g.out_tx.clone()
         };
         if let Some(tx) = tx {
@@ -1927,8 +2433,13 @@ impl P2pManager {
                     saved_to: None,
                 },
             );
+            persist_active_conversation_locked(&mut g);
             g.out_tx.clone()
         };
+
+        for spec in &specs {
+            self.archive_out_attachment(spec);
+        }
 
         if let Some(tx) = tx {
             tx.send(OutCommand::Note {
@@ -2014,7 +2525,9 @@ impl P2pManager {
                         saved_to: None,
                     },
                 );
+                persist_active_conversation_locked(&mut g);
             }
+            self.archive_out_attachment(&spec);
             tx.send(OutCommand::StandaloneFile {
                 transfer_id: id,
                 att: spec,
@@ -2070,8 +2583,10 @@ impl P2pManager {
                     saved_to: None,
                 },
             );
+            persist_active_conversation_locked(&mut g);
             g.out_tx.clone()
         };
+        self.archive_out_attachment(&spec);
         if let Some(tx) = tx {
             tx.send(OutCommand::StandaloneFile {
                 transfer_id: id,
@@ -2092,27 +2607,45 @@ impl P2pManager {
         let tr = g
             .transfers
             .iter()
-            .find(|t| t.id == transfer_id && t.direction == "in" && t.done)
+            .chain(g.conversations.iter().flat_map(|c| c.transfers.iter()))
+            .find(|t| t.id == transfer_id && t.done)
             .cloned()
             .ok_or_else(|| "Transferência ainda não foi concluída.".to_string())?;
         let mut blobs = Vec::with_capacity(tr.attachments.len());
         for att in &tr.attachments {
             if let Some(b) = g.incoming_blobs.get(&att.id) {
                 blobs.push((b.name.clone(), b.mime_type.clone(), b.data.clone()));
+            } else if let Some(ref key) = g.hist_key {
+                if let Ok(bytes) = read_encrypted_blob(&g.hist_dir, key, &att.id) {
+                    blobs.push((att.name.clone(), att.mime_type.clone(), bytes));
+                }
             }
         }
         Ok((tr, blobs))
     }
 
+    fn mark_transfer_saved_locked(g: &mut P2pInner, transfer_id: &str, saved_to: &str) {
+        if let Some(item) = g.transfers.iter_mut().find(|t| t.id == transfer_id) {
+            item.saved_to = Some(saved_to.to_string());
+        }
+        let mut touched_conv = false;
+        for conv in &mut g.conversations {
+            if let Some(item) = conv.transfers.iter_mut().find(|t| t.id == transfer_id) {
+                item.saved_to = Some(saved_to.to_string());
+                touched_conv = true;
+            }
+        }
+        if touched_conv {
+            if let Some(ref key) = g.hist_key {
+                let _ = save_encrypted_history(&g.hist_dir, key, &g.conversations);
+            }
+        }
+    }
+
     pub fn save_incoming_to_public(&self, transfer_id: &str) -> Result<Vec<StickyNote>, String> {
         let (tr, blobs) = self.take_transfer_payload(transfer_id)?;
-        let title = if tr.kind == "file" {
-            tr.title.clone()
-        } else {
-            tr.title
-        };
         let notes = self.vault.import_p2p_note_to_public(
-            title,
+            tr.title,
             tr.note_content,
             tr.color,
             tr.is_checklist,
@@ -2121,9 +2654,7 @@ impl P2pManager {
         )?;
         {
             let mut g = self.inner.lock().unwrap();
-            if let Some(item) = g.transfers.iter_mut().find(|t| t.id == transfer_id) {
-                item.saved_to = Some("public".to_string());
-            }
+            Self::mark_transfer_saved_locked(&mut g, transfer_id, "public");
             for att in &tr.attachments {
                 g.incoming_blobs.remove(&att.id);
             }
@@ -2148,9 +2679,7 @@ impl P2pManager {
         )?;
         {
             let mut g = self.inner.lock().unwrap();
-            if let Some(item) = g.transfers.iter_mut().find(|t| t.id == transfer_id) {
-                item.saved_to = Some("vault".to_string());
-            }
+            Self::mark_transfer_saved_locked(&mut g, transfer_id, "vault");
             for att in &tr.attachments {
                 g.incoming_blobs.remove(&att.id);
             }
@@ -2178,9 +2707,7 @@ impl P2pManager {
         }
         {
             let mut g = self.inner.lock().unwrap();
-            if let Some(item) = g.transfers.iter_mut().find(|t| t.id == transfer_id) {
-                item.saved_to = Some("exported".to_string());
-            }
+            Self::mark_transfer_saved_locked(&mut g, transfer_id, "exported");
         }
         self.emit_update();
         Ok(last_path)
@@ -2336,5 +2863,88 @@ mod tests {
         assert_eq!(pt.as_slice(), b"hello online");
         assert_ne!(&*h_rx, &[0u8; 32]);
         assert_ne!(&*g_tx, &[0u8; 32]);
+    }
+
+    #[test]
+    fn p2p_encrypted_history_persist_and_delete() {
+        let dir = std::env::temp_dir().join(format!("lp_p2p_hist_{}", Uuid::new_v4()));
+        let vm = Arc::new(VaultManager::new(dir.clone()).unwrap());
+        let p2p = P2pManager::new(vm.clone());
+
+        let conv_id = Uuid::new_v4().to_string();
+        let att_id = Uuid::new_v4().to_string();
+        let tr_id = Uuid::new_v4().to_string();
+        let secret_text = "mensagem-ultra-secreta-991";
+        let blob_bytes = b"encrypted-attachment-bytes-xyz".to_vec();
+
+        {
+            let mut g = p2p.inner.lock().unwrap();
+            let key = g.hist_key.clone().unwrap();
+            store_encrypted_blob(&g.hist_dir, &key, &att_id, &blob_bytes).unwrap();
+            g.current_conv_id = Some(conv_id.clone());
+            g.peer_name = Some("Toninho".to_string());
+            g.pairing_code = "LP-ABCD-EFGH".to_string();
+            g.messages.push(P2pChatMessage {
+                id: Uuid::new_v4().to_string(),
+                sender: "Gartuja".to_string(),
+                from_self: true,
+                text: secret_text.to_string(),
+                timestamp: Utc::now().to_rfc3339(),
+            });
+            g.transfers.push(P2pTransferItem {
+                id: tr_id.clone(),
+                direction: "in".to_string(),
+                kind: "file".to_string(),
+                title: "foto.png".to_string(),
+                note_content: String::new(),
+                color: "indigo".to_string(),
+                is_checklist: false,
+                checklist: vec![],
+                attachments: vec![P2pAttachmentInfo {
+                    id: att_id.clone(),
+                    name: "foto.png".to_string(),
+                    mime_type: "image/png".to_string(),
+                    kind: "image".to_string(),
+                    size_bytes: blob_bytes.len() as u64,
+                }],
+                size_bytes: blob_bytes.len() as u64,
+                bytes_transferred: blob_bytes.len() as u64,
+                done: true,
+                source_is_vault: false,
+                saved_to: None,
+            });
+            persist_active_conversation_locked(&mut g);
+        }
+
+        // Encrypted on-disk files must not expose plaintext chat or blob contents
+        let hist_raw = fs::read(dir.join("p2p_history").join("history.enc")).unwrap();
+        assert!(!hist_raw.windows(secret_text.len()).any(|w| w == secret_text.as_bytes()));
+        let blob_enc_path = dir
+            .join("p2p_history")
+            .join("blobs")
+            .join(format!("{att_id}.enc"));
+        let blob_raw = fs::read(&blob_enc_path).unwrap();
+        assert!(!blob_raw.windows(blob_bytes.len()).any(|w| w == blob_bytes.as_slice()));
+
+        // Fresh manager instance reloads encrypted history & exports encrypted blob cleanly
+        let p2p_reloaded = P2pManager::new(vm.clone());
+        let snap = p2p_reloaded.snapshot();
+        assert_eq!(snap.conversations.len(), 1);
+        assert_eq!(snap.conversations[0].messages[0].text, secret_text);
+
+        let export_dir = std::env::temp_dir().join(format!("lp_p2p_exp_{}", Uuid::new_v4()));
+        fs::create_dir_all(&export_dir).unwrap();
+        let exported_file = p2p_reloaded
+            .export_incoming_to_dir(&tr_id, &export_dir.to_string_lossy())
+            .unwrap();
+        assert_eq!(fs::read(&exported_file).unwrap(), blob_bytes);
+
+        // Deleting conversation shreds its encrypted blobs & updates history
+        let after_del = p2p_reloaded.delete_conversation(conv_id);
+        assert!(after_del.conversations.is_empty());
+        assert!(!blob_enc_path.exists());
+
+        let _ = fs::remove_dir_all(&export_dir);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

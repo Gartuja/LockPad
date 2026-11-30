@@ -154,8 +154,19 @@ export interface DiscoveredPeer {
   port: number;
 }
 
+export interface SavedP2pConversation {
+  id: string;
+  peer_name: string;
+  last_room_code: string;
+  mode: "online" | "lan";
+  created_at: string;
+  updated_at: string;
+  messages: P2pChatMessage[];
+  transfers: P2pTransferItem[];
+}
+
 export interface P2pSnapshot {
-  status: "idle" | "hosting" | "connecting" | "connected";
+  status: "idle" | "hosting" | "connecting" | "reconnecting" | "connected";
   mode: "online" | "lan";
   device_name: string;
   port: number;
@@ -164,9 +175,12 @@ export interface P2pSnapshot {
   peer_name: string | null;
   sas_code: string | null;
   error: string | null;
+  reconnect_prompt_room: string | null;
+  reconnect_prompt_is_host: boolean;
   discovered_peers: DiscoveredPeer[];
   messages: P2pChatMessage[];
   transfers: P2pTransferItem[];
+  conversations: SavedP2pConversation[];
 }
 
 export interface SignalPollResult {

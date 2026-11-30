@@ -106,16 +106,19 @@ export const App: React.FC = () => {
     peer_name: null,
     sas_code: null,
     error: null,
+    reconnect_prompt_room: null,
+    reconnect_prompt_is_host: false,
     discovered_peers: [],
     messages: [],
     transfers: [],
+    conversations: [],
   });
   const [showQuickUnlock, setShowQuickUnlock] = useState(false);
   const [quickPass, setQuickPass] = useState("");
   const [quickUnlockError, setQuickUnlockError] = useState<string | null>(null);
   const [showCloseConfirm, setShowCloseConfirm] = useState(false);
   const [detachedIds, setDetachedIds] = useState<string[]>([]);
-  const [appVersion, setAppVersion] = useState("2.2.0");
+  const [appVersion, setAppVersion] = useState("2.2.1");
   const [storeLoaded, setStoreLoaded] = useState(false);
   const [banner, setBanner] = useState<{ text: string; isError?: boolean } | null>(null);
   const t = getStrings(preferences.language);
@@ -787,6 +790,8 @@ export const App: React.FC = () => {
           <span className="p2p-status-text">
             {p2pSnapshot.status === "connected"
               ? `${t.p2pConnectedWith} ${p2pSnapshot.peer_name ?? ""}`
+              : p2pSnapshot.status === "reconnecting"
+              ? `${t.p2pReconnecting} (${p2pSnapshot.pairing_code})`
               : p2pSnapshot.status === "connecting"
               ? `${t.p2pDockConnecting} (${p2pSnapshot.pairing_code})`
               : p2pSnapshot.mode === "online"
@@ -804,7 +809,7 @@ export const App: React.FC = () => {
             onClick={(e) => {
               e.stopPropagation();
               stopWebrtcTransport();
-              void api.p2pDisconnect(false).then(handleP2pSnapshot);
+              void api.p2pDisconnect(true).then(handleP2pSnapshot);
             }}
           >
             <X size={12} />
