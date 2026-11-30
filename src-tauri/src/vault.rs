@@ -1,8 +1,9 @@
 use crate::crypto::{
-    atomic_write, chunk_aad, chunk_nonce, decrypt_aead, derive_kek, encrypt_aead,
+    atomic_write, chunk_aad, chunk_nonce, decrypt_aead, derive_kek_with_params, encrypt_aead,
     generate_recovery_key_24, normalize_recovery_key, random_bytes, recovery_pubkey_from_key,
-    shred_file, unwrap_dek_with_recovery_key, wrap_dek_with_recovery_pubkey, CHUNK_SIZE,
-    POLY1305_TAG_LEN,
+    unwrap_dek_with_recovery_key, wrap_dek_with_recovery_pubkey, ARGON2_DEFAULT_M_KIB,
+    ARGON2_DEFAULT_P_COST, ARGON2_DEFAULT_T_COST, ARGON2_LEGACY_M_KIB, ARGON2_LEGACY_P_COST,
+    ARGON2_LEGACY_T_COST, CHUNK_SIZE, POLY1305_TAG_LEN,
 };
 use crate::models::{
     AppPreferences, ChecklistItem, NoteAttachment, PublicStore, StickyNote, VaultFile,
@@ -24,6 +25,13 @@ const VERIFIER_MAGIC: &[u8] = b"LOCKPAD_VAULT_VERIFIED_V1";
 const AAD_DEK: &[u8] = b"lockpad-v1-dek";
 const AAD_VERIFIER: &[u8] = b"lockpad-v1-verifier";
 const AAD_MANIFEST: &[u8] = b"lockpad-v1-manifest";
+
+fn remove_file_if_exists(path: &Path) -> Result<(), String> {
+    if path.exists() {
+        fs::remove_file(path).map_err(|e| format!("Failed to delete file: {e}"))?;
+    }
+    Ok(())
+}
 
 pub struct VaultInner {
     pub data_dir: PathBuf,
@@ -296,7 +304,13 @@ impl VaultManager {
             .map_err(|e| format!("Create blobs dir failed: {e}"))?;
 
         let salt = random_bytes::<32>();
-        let kek = derive_kek(passphrase, &salt)?;
+        let kek = derive_kek_with_params(
+            passphrase,
+            &salt,
+            ARGON2_DEFAULT_M_KIB,
+            ARGON2_DEFAULT_T_COST,
+            ARGON2_DEFAULT_P_COST,
+        )?;
         let dek = Zeroizing::new(random_bytes::<32>());
 
         let wrapped_dek_nonce = random_bytes::<24>();
@@ -346,6 +360,9 @@ impl VaultManager {
             recovery_ephemeral_pub,
             recovery_wrapped_dek_nonce,
             recovery_wrapped_dek,
+            argon2_m_kib: Some(ARGON2_DEFAULT_M_KIB),
+            argon2_t_cost: Some(ARGON2_DEFAULT_T_COST),
+            argon2_p_cost: Some(ARGON2_DEFAULT_P_COST),
         };
 
         let vault_lang = pub_store
@@ -409,7 +426,10 @@ impl VaultManager {
             .try_into()
             .map_err(|_| "Invalid salt length".to_string())?;
 
-        let kek = derive_kek(passphrase, &salt)?;
+        let m_kib = meta.argon2_m_kib.unwrap_or(ARGON2_LEGACY_M_KIB);
+        let t_cost = meta.argon2_t_cost.unwrap_or(ARGON2_LEGACY_T_COST);
+        let p_cost = meta.argon2_p_cost.unwrap_or(ARGON2_LEGACY_P_COST);
+        let kek = derive_kek_with_params(passphrase, &salt, m_kib, t_cost, p_cost)?;
 
         let wrapped_nonce_vec = B64
             .decode(&meta.wrapped_dek_nonce)
@@ -555,7 +575,10 @@ impl VaultManager {
         let salt: [u8; 32] = salt_vec
             .try_into()
             .map_err(|_| "Invalid salt length".to_string())?;
-        let kek = derive_kek(candidate, &salt)?;
+        let m_kib = meta.argon2_m_kib.unwrap_or(ARGON2_LEGACY_M_KIB);
+        let t_cost = meta.argon2_t_cost.unwrap_or(ARGON2_LEGACY_T_COST);
+        let p_cost = meta.argon2_p_cost.unwrap_or(ARGON2_LEGACY_P_COST);
+        let kek = derive_kek_with_params(candidate, &salt, m_kib, t_cost, p_cost)?;
 
         let wrapped_nonce_vec = B64
             .decode(&meta.wrapped_dek_nonce)
@@ -626,7 +649,13 @@ impl VaultManager {
         let existing_meta = Self::load_meta(&data_dir)?;
         let dek = Self::verify_passphrase_only(&data_dir, current)?;
         let new_salt = random_bytes::<32>();
-        let new_kek = derive_kek(new_pass, &new_salt)?;
+        let new_kek = derive_kek_with_params(
+            new_pass,
+            &new_salt,
+            ARGON2_DEFAULT_M_KIB,
+            ARGON2_DEFAULT_T_COST,
+            ARGON2_DEFAULT_P_COST,
+        )?;
         let new_wrapped_nonce = random_bytes::<24>();
         let new_wrapped_dek = encrypt_aead(&new_kek, &new_wrapped_nonce, &*dek, AAD_DEK)?;
         let new_verifier_nonce = random_bytes::<24>();
@@ -651,6 +680,9 @@ impl VaultManager {
             recovery_wrapped_dek: existing_meta
                 .as_ref()
                 .and_then(|m| m.recovery_wrapped_dek.clone()),
+            argon2_m_kib: Some(ARGON2_DEFAULT_M_KIB),
+            argon2_t_cost: Some(ARGON2_DEFAULT_T_COST),
+            argon2_p_cost: Some(ARGON2_DEFAULT_P_COST),
         };
         Self::save_meta(&data_dir, &meta)?;
         Ok(())
@@ -695,7 +727,7 @@ impl VaultManager {
         Self::save_manifest(&data_dir, &dek, &updated)?;
         for blob_id in orphaned_blobs {
             let blob_path = Self::blobs_dir(&data_dir).join(format!("{blob_id}.lpb"));
-            let _ = shred_file(&blob_path);
+            let _ = remove_file_if_exists(&blob_path);
         }
         guard.last_activity = Instant::now();
         Ok(updated)
@@ -996,7 +1028,7 @@ impl VaultManager {
             .ok_or_else(|| "Arquivo não encontrado.".to_string())?;
         let removed = manifest.files.remove(idx);
         let blob_path = Self::blobs_dir(&data_dir).join(format!("{}.lpb", removed.blob_id));
-        shred_file(&blob_path)?;
+        remove_file_if_exists(&blob_path)?;
         let updated = manifest.clone();
         Self::save_manifest(&data_dir, &dek, &updated)?;
         guard.last_activity = Instant::now();
@@ -1031,11 +1063,11 @@ impl VaultManager {
             }
         }
 
-        let mut blobs_to_shred = Vec::new();
+        let mut blobs_to_delete = Vec::new();
         manifest.files.retain(|file| {
             if let Some(fid) = &file.folder_id {
                 if target_folders.contains(fid) {
-                    blobs_to_shred.push(file.blob_id.clone());
+                    blobs_to_delete.push(file.blob_id.clone());
                     return false;
                 }
             }
@@ -1043,9 +1075,9 @@ impl VaultManager {
         });
         manifest.folders.retain(|f| !target_folders.contains(&f.id));
 
-        for blob_id in blobs_to_shred {
+        for blob_id in blobs_to_delete {
             let blob_path = Self::blobs_dir(&data_dir).join(format!("{blob_id}.lpb"));
-            shred_file(&blob_path)?;
+            remove_file_if_exists(&blob_path)?;
         }
 
         let updated = manifest.clone();
@@ -1304,34 +1336,23 @@ impl VaultManager {
 
         let guard_path = vault_dir.join(".lockpad.guard");
         if guard_path.exists() {
-            let _ = shred_file(&guard_path);
+            let _ = remove_file_if_exists(&guard_path);
         }
 
-        // Shred all blobs
+        // Remove wrapped DEK, encrypted manifest, and blobs (cryptographic erasure)
         let blobs_dir = Self::blobs_dir(&data_dir);
         if blobs_dir.exists() {
-            for entry in fs::read_dir(&blobs_dir).map_err(|e| format!("Read blobs dir: {e}"))? {
-                if let Ok(ent) = entry {
-                    let p = ent.path();
-                    if p.is_file() {
-                        shred_file(&p)?;
-                    }
-                }
-            }
             let _ = fs::remove_dir_all(&blobs_dir);
         }
 
-        shred_file(&Self::manifest_path(&data_dir))?;
-        shred_file(&Self::meta_path(&data_dir))?;
+        remove_file_if_exists(&Self::manifest_path(&data_dir))?;
+        remove_file_if_exists(&Self::meta_path(&data_dir))?;
         if vault_dir.exists() {
             let _ = fs::remove_dir_all(&vault_dir);
         }
 
         if also_wipe_public {
-            let pub_path = Self::public_store_path(&data_dir);
-            if pub_path.exists() {
-                shred_file(&pub_path)?;
-            }
+            remove_file_if_exists(&Self::public_store_path(&data_dir))?;
             let pub_media = Self::public_media_dir(&data_dir);
             if pub_media.exists() {
                 let _ = fs::remove_dir_all(&pub_media);
@@ -1527,7 +1548,7 @@ impl VaultManager {
         Self::save_manifest(&data_dir, &dek, &updated)?;
         if let Some(bid) = blob_id_to_shred {
             let blob_path = Self::blobs_dir(&data_dir).join(format!("{bid}.lpb"));
-            let _ = shred_file(&blob_path);
+            let _ = remove_file_if_exists(&blob_path);
         }
         guard.last_activity = Instant::now();
         Ok(updated)

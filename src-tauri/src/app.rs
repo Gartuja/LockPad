@@ -8,8 +8,6 @@ use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 use zeroize::Zeroizing;
 
-static INTRUSION_TRIGGERED: AtomicBool = AtomicBool::new(false);
-
 struct AppRuntime {
     vault: Arc<VaultManager>,
     p2p: Arc<P2pManager>,
@@ -20,75 +18,11 @@ struct AppRuntime {
     desktop_widgets: Mutex<HashSet<String>>,
 }
 
-fn is_debugger_attached() -> bool {
-    #[cfg(all(target_os = "windows", not(debug_assertions), not(test)))]
-    {
-        extern "system" {
-            fn IsDebuggerPresent() -> i32;
-        }
-        return unsafe { IsDebuggerPresent() != 0 };
-    }
-    #[cfg(all(target_os = "linux", not(debug_assertions), not(test)))]
-    {
-        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-            for line in status.lines() {
-                if let Some(val) = line.strip_prefix("TracerPid:") {
-                    if let Ok(pid) = val.trim().parse::<i32>() {
-                        if pid > 0 {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        return false;
-    }
-    #[cfg(any(debug_assertions, test, not(any(target_os = "windows", target_os = "linux"))))]
-    {
-        false
-    }
-}
-
 fn trigger_intrusion_lockdown(app: &AppHandle, runtime: &Arc<AppRuntime>, _reason: &str) {
-    if INTRUSION_TRIGGERED.swap(true, Ordering::SeqCst) {
-        return;
-    }
     runtime.vault.lock();
     close_vault_popouts(app);
     sync_screen_protection(app, runtime);
-    let _ = app.emit("intrusion-detected", "Aqui Não Camarada");
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.show();
-        let _ = win.unminimize();
-        let _ = win.set_always_on_top(true);
-        let _ = win.set_focus();
-    }
-
-    #[cfg(not(test))]
-    std::thread::spawn(|| {
-        std::thread::sleep(std::time::Duration::from_millis(1600));
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
-            let _ = std::process::Command::new("shutdown")
-                .args(["/s", "/t", "1", "/f", "/c", "Aqui Nao Camarada"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn();
-        }
-        #[cfg(target_os = "linux")]
-        {
-            if std::process::Command::new("systemctl")
-                .arg("poweroff")
-                .spawn()
-                .is_err()
-            {
-                let _ = std::process::Command::new("shutdown")
-                    .args(["-h", "now"])
-                    .spawn();
-            }
-        }
-    });
+    let _ = app.emit("intrusion-detected", "Aqui Não Camarada — Cofre bloqueado por segurança.");
 }
 
 fn check_vault_intrusion(app: &AppHandle, state: &Arc<AppRuntime>, err: &str) {
@@ -1532,9 +1466,6 @@ pub fn run() {
                 loop {
                     std::thread::sleep(std::time::Duration::from_millis(350));
                     tick = tick.wrapping_add(1);
-                    if is_debugger_attached() {
-                        trigger_intrusion_lockdown(&handle, &runtime_bg, "Debugger attached");
-                    }
 
                     // Keep pinned overlay notes visible even after Win+D / "Show Desktop"
                     let overlay_labels: Vec<String> = runtime_bg

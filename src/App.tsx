@@ -118,7 +118,7 @@ export const App: React.FC = () => {
   const [quickUnlockError, setQuickUnlockError] = useState<string | null>(null);
   const [showCloseConfirm, setShowCloseConfirm] = useState(false);
   const [detachedIds, setDetachedIds] = useState<string[]>([]);
-  const [appVersion, setAppVersion] = useState("2.2.3");
+  const [appVersion, setAppVersion] = useState("2.2.4");
   const [storeLoaded, setStoreLoaded] = useState(false);
   const [banner, setBanner] = useState<{ text: string; isError?: boolean } | null>(null);
   const [intrusionMessage, setIntrusionMessage] = useState<string | null>(null);
@@ -677,24 +677,30 @@ export const App: React.FC = () => {
     >
       {intrusionMessage && (
         <div
-          style={{
-            position: "fixed",
-            inset: 0,
-            zIndex: 99999,
-            background: "rgba(127, 29, 29, 0.97)",
-            display: "flex",
-            flexDirection: "column",
-            alignItems: "center",
-            justifyContent: "center",
-            gap: 16,
-            padding: 24,
-            textAlign: "center",
-            color: "#ffffff",
-          }}
+          className="modal-backdrop"
+          style={{ zIndex: 99999 }}
+          onClick={() => setIntrusionMessage(null)}
         >
-          <AlertTriangle size={64} strokeWidth={2.2} color="#fca5a5" />
-          <div style={{ fontSize: 30, fontWeight: 900, letterSpacing: "0.02em" }}>
-            {intrusionMessage}
+          <div
+            className="modal-card"
+            style={{
+              maxWidth: 380,
+              borderColor: "rgba(248, 113, 113, 0.55)",
+              textAlign: "center",
+              alignItems: "center",
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <AlertTriangle size={44} strokeWidth={2.2} color="#f87171" />
+            <div style={{ fontSize: 18, fontWeight: 800, color: "#fca5a5" }}>
+              {intrusionMessage}
+            </div>
+            <button
+              className="btn btn-primary"
+              onClick={() => setIntrusionMessage(null)}
+            >
+              OK
+            </button>
           </div>
         </div>
       )}

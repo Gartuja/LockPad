@@ -111,6 +111,12 @@ pub struct VaultMeta {
     pub recovery_wrapped_dek_nonce: Option<String>,
     #[serde(default)]
     pub recovery_wrapped_dek: Option<String>,
+    #[serde(default)]
+    pub argon2_m_kib: Option<u32>,
+    #[serde(default)]
+    pub argon2_t_cost: Option<u32>,
+    #[serde(default)]
+    pub argon2_p_cost: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

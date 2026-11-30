@@ -1,5 +1,5 @@
 use crate::crypto::{
-    atomic_write, decrypt_aead, encrypt_aead, random_bytes, shred_file, CHUNK_SIZE,
+    atomic_write, decrypt_aead, encrypt_aead, random_bytes, CHUNK_SIZE,
 };
 use crate::models::{ChecklistItem, StickyNote, VaultManifest};
 use crate::vault::{apply_vault_fs_protection, classify_mime, sanitize_filename, VaultManager};
@@ -890,11 +890,11 @@ fn read_encrypted_blob(
     decrypt_aead(key, &nonce, &raw[24..], aad.as_bytes())
 }
 
-fn shred_encrypted_blob(hist_dir: &Path, blob_id: &str) {
+fn delete_encrypted_blob(hist_dir: &Path, blob_id: &str) {
     let safe_id = sanitize_filename(blob_id);
     let path = hist_dir.join("blobs").join(format!("{safe_id}.enc"));
     if path.exists() {
-        let _ = shred_file(&path);
+        let _ = fs::remove_file(&path);
     }
 }
 
@@ -1595,6 +1595,12 @@ impl P2pManager {
                         return Ok(true);
                     }
                     let mut g = self.inner.lock().unwrap();
+                    let active_ram_bytes: u64 = g.incoming_blobs.values().map(|b| b.size_bytes).sum();
+                    if g.incoming_blobs.contains_key(&offer.id)
+                        || active_ram_bytes.saturating_add(offer.size_bytes) > P2P_MAX_INCOMING_BYTES
+                    {
+                        return Ok(true);
+                    }
                     g.incoming_blobs.insert(
                         offer.id.clone(),
                         IncomingBlob {
@@ -2103,7 +2109,7 @@ impl P2pManager {
                 let removed = g.conversations.remove(pos);
                 for tr in &removed.transfers {
                     for att in &tr.attachments {
-                        shred_encrypted_blob(&g.hist_dir, &att.id);
+                        delete_encrypted_blob(&g.hist_dir, &att.id);
                     }
                 }
                 if let Some(ref key) = g.hist_key {
@@ -2128,14 +2134,20 @@ impl P2pManager {
             for conv in drained {
                 for tr in &conv.transfers {
                     for att in &tr.attachments {
-                        shred_encrypted_blob(&g.hist_dir, &att.id);
+                        delete_encrypted_blob(&g.hist_dir, &att.id);
                     }
                 }
             }
             let hist_file = g.hist_dir.join("history.enc");
             if hist_file.exists() {
-                let _ = shred_file(&hist_file);
+                let _ = fs::remove_file(&hist_file);
             }
+            // Cryptographic erasure: removing the master key renders any remaining ciphertext unreadable
+            let key_file = g.hist_dir.join("p2p.key");
+            if key_file.exists() {
+                let _ = fs::remove_file(&key_file);
+            }
+            g.hist_key = ensure_history_key(&g.hist_dir);
             if g.status == "idle" {
                 g.messages.clear();
                 g.transfers.clear();

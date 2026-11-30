@@ -5,13 +5,20 @@ use chacha20poly1305::{
 };
 use rand::RngCore;
 use std::fs::{self, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::Write;
 use std::path::Path;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
 const AAD_RECOVERY_DEK: &[u8] = b"lockpad-v1-recovery-dek";
 const RECOVERY_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+pub const ARGON2_DEFAULT_M_KIB: u32 = 131_072; // 128 MiB
+pub const ARGON2_DEFAULT_T_COST: u32 = 4;      // 4 iterations
+pub const ARGON2_DEFAULT_P_COST: u32 = 4;      // 4 lanes
+pub const ARGON2_LEGACY_M_KIB: u32 = 65_536;   // 64 MiB (legacy vaults & recovery KDF)
+pub const ARGON2_LEGACY_T_COST: u32 = 3;
+pub const ARGON2_LEGACY_P_COST: u32 = 4;
 
 pub const CHUNK_SIZE: usize = 256 * 1024; // 256 KiB plaintext per chunk
 pub const POLY1305_TAG_LEN: usize = 16;
@@ -23,9 +30,18 @@ pub fn random_bytes<const N: usize>() -> [u8; N] {
 }
 
 /// Derives a 256-bit Key Encryption Key (KEK) from a passphrase and 32-byte salt
-/// using Argon2id (64 MiB memory, 3 iterations, 4 lanes).
-pub fn derive_kek(passphrase: &str, salt: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, String> {
-    let params = Params::new(65536, 3, 4, Some(32))
+/// using configurable Argon2id parameters (enforcing minimum safe work factor).
+pub fn derive_kek_with_params(
+    passphrase: &str,
+    salt: &[u8; 32],
+    m_kib: u32,
+    t_cost: u32,
+    p_cost: u32,
+) -> Result<Zeroizing<[u8; 32]>, String> {
+    let safe_m = m_kib.max(ARGON2_LEGACY_M_KIB);
+    let safe_t = t_cost.max(ARGON2_LEGACY_T_COST);
+    let safe_p = p_cost.max(1);
+    let params = Params::new(safe_m, safe_t, safe_p, Some(32))
         .map_err(|e| format!("Argon2 params error: {e}"))?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut key = Zeroizing::new([0u8; 32]);
@@ -33,6 +49,17 @@ pub fn derive_kek(passphrase: &str, salt: &[u8; 32]) -> Result<Zeroizing<[u8; 32
         .hash_password_into(passphrase.as_bytes(), salt, &mut *key)
         .map_err(|e| format!("Key derivation failed: {e}"))?;
     Ok(key)
+}
+
+/// Derives a 256-bit KEK using legacy/recovery Argon2id defaults (64 MiB, 3 iterations, 4 lanes).
+pub fn derive_kek(passphrase: &str, salt: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, String> {
+    derive_kek_with_params(
+        passphrase,
+        salt,
+        ARGON2_LEGACY_M_KIB,
+        ARGON2_LEGACY_T_COST,
+        ARGON2_LEGACY_P_COST,
+    )
 }
 
 pub fn encrypt_aead(
@@ -119,50 +146,6 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
         let _ = fs::remove_file(&tmp_path);
         format!("Failed to replace target file: {e}")
     })?;
-    Ok(())
-}
-
-/// Overwrites a file with random bytes and zeros before deleting it from disk.
-pub fn shred_file(path: &Path) -> Result<(), String> {
-    if !path.exists() {
-        return Ok(());
-    }
-    let meta = fs::metadata(path).map_err(|e| format!("Metadata error: {e}"))?;
-    let len = meta.len();
-    if len > 0 {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .open(path)
-            .map_err(|e| format!("Open for shred failed: {e}"))?;
-
-        let mut buf = vec![0u8; 64 * 1024];
-        // Pass 1: random bytes
-        file.seek(SeekFrom::Start(0))
-            .map_err(|e| format!("Seek failed: {e}"))?;
-        let mut remaining = len;
-        while remaining > 0 {
-            let n = remaining.min(buf.len() as u64) as usize;
-            rand::thread_rng().fill_bytes(&mut buf[..n]);
-            file.write_all(&buf[..n])
-                .map_err(|e| format!("Shred write failed: {e}"))?;
-            remaining -= n as u64;
-        }
-        let _ = file.sync_all();
-
-        // Pass 2: zeros
-        buf.fill(0);
-        file.seek(SeekFrom::Start(0))
-            .map_err(|e| format!("Seek failed: {e}"))?;
-        remaining = len;
-        while remaining > 0 {
-            let n = remaining.min(buf.len() as u64) as usize;
-            file.write_all(&buf[..n])
-                .map_err(|e| format!("Shred zero failed: {e}"))?;
-            remaining -= n as u64;
-        }
-        let _ = file.sync_all();
-    }
-    fs::remove_file(path).map_err(|e| format!("Remove after shred failed: {e}"))?;
     Ok(())
 }
 
@@ -303,13 +286,17 @@ mod tests {
     }
 
     #[test]
-    fn shred_file_overwrites_and_deletes() {
-        let dir = std::env::temp_dir().join(format!("lockpad_test_{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("secret.bin");
-        fs::write(&file, b"sensitive data 1234567890").unwrap();
-        shred_file(&file).unwrap();
-        assert!(!file.exists());
-        let _ = fs::remove_dir_all(&dir);
+    fn argon2_custom_params_derive_distinct_keys() {
+        let salt = random_bytes::<32>();
+        let k_legacy = derive_kek("minha-senha-longa-123", &salt).unwrap();
+        let k_strong = derive_kek_with_params(
+            "minha-senha-longa-123",
+            &salt,
+            ARGON2_DEFAULT_M_KIB,
+            ARGON2_DEFAULT_T_COST,
+            ARGON2_DEFAULT_P_COST,
+        )
+        .unwrap();
+        assert_ne!(k_legacy.as_slice(), k_strong.as_slice());
     }
 }

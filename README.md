@@ -10,7 +10,7 @@
 
 Notas adesivas flutuantes para **Windows** e **Linux** com cofre criptografado oculto, widget estilo Rainmeter na área de trabalho e compartilhamento P2P ponta a ponta pela Internet ou rede local. **100% local-first, código aberto, sem contas e sem servidores na nuvem.**
 
-[![Download](https://img.shields.io/badge/download-v2.2.3-e65c3a?style=flat-square)](https://github.com/Gartuja/LockPad/releases/latest)
+[![Download](https://img.shields.io/badge/download-v2.2.4-e65c3a?style=flat-square)](https://github.com/Gartuja/LockPad/releases/latest)
 [![Platforms](https://img.shields.io/badge/plataforma-Windows%20%7C%20Linux-3b82f6?style=flat-square)](https://github.com/Gartuja/LockPad/releases/latest)
 [![Criptografia](https://img.shields.io/badge/criptografia-Argon2id%20%2B%20XChaCha20--Poly1305-10b981?style=flat-square)](#níveis-de-segurança-e-arquitetura-criptográfica)
 [![Licença](https://img.shields.io/badge/licença-MIT-6366f1?style=flat-square)](LICENSE)
@@ -77,18 +77,22 @@ O LockPad foi construído em **Rust nativo** com foco em resistência contra ace
 
 | Camada | Tecnologia Aplicada | Proteção Oferecida |
 | :--- | :--- | :--- |
-| **Derivação de Chave** | **Argon2id** (`64 MiB` RAM, `3` iterações, `4` threads, salt de `256 bits`) | Impede ataques rápidos de força bruta por GPU/ASIC contra a senha ou frase mestre. |
-| **Criptografia de Arquivos & Cofre** | **XChaCha20-Poly1305 (AEAD)** em blocos de `256 KiB` | Criptografia autenticada com nonce de `192 bits` e AAD único por arquivo/chunk (`blob_id:chunk_idx`), impedindo adulteração ou reordenação. |
+| **Derivação de Chave** | **Argon2id** (`128 MiB` RAM, `4` iterações, `4` threads, salt de `256 bits`) | Dificulta ataques offline contra o arquivo do cofre (requer senha/frase mestre longa e forte). |
+| **Criptografia de Arquivos & Cofre** | **XChaCha20-Poly1305 (AEAD)** em blocos de `256 KiB` | Criptografia autenticada com nonce de `192 bits` (sem reuso) e AAD único por arquivo/chunk (`blob_id:chunk_idx`). |
 | **Chave Mestra & Recuperação** | DEK aleatória de `256 bits` + Chave de Recuperação `X25519` de 24 caracteres | A chave privada de recuperação nunca é armazenada no disco; o cofre guarda apenas a chave pública efêmera vinculada à DEK. |
-| **Gatilho Discreto (Stealth)** | Entrada silenciosa por digitação em qualquer nota ou `Ctrl+Shift+K` | O cofre permanece invisível para terceiros. Ao reconhecer a senha mestre na nota pública, a frase é removida instantaneamente antes de gravar no disco. |
-| **Higiene de Memória RAM** | `Zeroizing` + Bloqueio Automático por Inatividade | Chaves, senhas e arquivos descriptografados são limpos da RAM ao bloquear (`Ctrl+Shift+L`), ao atingir o tempo limite ou ao fechar o aplicativo. |
-| **P2P Ponta a Ponta (E2EE)** | **X25519** + Transcript `SHA-256` + Código **SAS** de 6 dígitos + **XChaCha20-Poly1305** | Chaves efêmeras por sessão com verificação visual SAS contra ataques Man-in-the-Middle (MitM) e contador sequencial anti-replay. |
+| **Gatilho Discreto (Stealth)** | Entrada silenciosa por digitação em qualquer nota ou `Ctrl+Shift+K` | O cofre permanece oculto para uso cotidiano. Ao reconhecer a senha mestre na nota pública, a frase é removida antes de gravar no disco. |
+| **Higiene de Memória RAM** | `Zeroizing` + Bloqueio Automático por Inatividade | Chaves, senhas e manifestos em memória são zerados ao bloquear (`Ctrl+Shift+L`), ao atingir o tempo limite ou ao sair do app. |
+| **P2P Ponta a Ponta (E2EE)** | **X25519** + Transcript `SHA-256` + Código **SAS** de 6 dígitos + **XChaCha20-Poly1305** | Chaves efêmeras direcionais por sessão com verificação visual SAS contra MitM, fila FIFO estrita e contador sequencial anti-replay. |
 | **Histórico Chat em Disco** | **Windows DPAPI** (`CryptProtectData`) + `XChaCha20-Poly1305` (Windows) / Permissão `0600` (Linux) | Mensagens e anexos salvos ficam criptografados em repouso vinculados à conta do usuário no sistema. |
-| **Anti-Captura de Tela** | API nativa Windows (`SetWindowDisplayAffinity` `WDA_EXCLUDEFROMCAPTURE`) | Oculta o conteúdo do cofre em capturas de tela, gravações e transmissões enquanto o modo Anti-Captura estiver ativo. |
-| **Trava Anti-Exclusão & Portátil** | Atributos `Hidden + System`, handle bloqueado (`.lockpad.guard`) e ACL NTFS `(DE)` | Impede a exclusão acidental ou maliciosa da pasta `AppData`, dos arquivos do cofre e do executável portátil até autenticação com a senha ou chave de recuperação. |
-| **Defesa Ativa Anti-Intrusão** | Detecção de Depurador (`IsDebuggerPresent` / `TracerPid`), bloqueio de Path Traversal, CORS estrito e limite de força bruta | Em builds de lançamento, tentativas explícitas de invasão (força bruta repetida, adulteração criptográfica, injeção de caminho ou depuração em memória) bloqueiam o cofre, limpam a RAM, exibem **"Aqui Não Camarada"** e desligam a máquina. |
-| **Destruição Segura (Shredding)** | Sobrescrita em 2 passos (bytes aleatórios + zeros + `sync_all`) | Ao deletar notas, conversas ou destruir o cofre, os dados são sobrescritos fisicamente antes da remoção. |
-| **Segurança da Interface** | **CSP** restritiva (`script-src 'self'; object-src 'none'`) + Sanitização HTML AST | Bloqueia qualquer execução de script remoto ou injeção XSS em notas e mensagens P2P. |
+| **Apagamento Criptográfico** | Remoção da `DEK` empacotada, `manifest.enc`, `p2p.key` e blobs `.lpb`/`.enc` | Como todo dado do cofre já é gravado criptografado com AEAD, destruir a chave e os metadados torna eventuais blocos residuais em SSD/Flash ilegíveis sem depender de sobrescrita lógica. |
+| **Anti-Captura & Travas Locais** | `SetWindowDisplayAffinity` (`WDA_EXCLUDEFROMCAPTURE`), `Hidden + System`, lock `.lockpad.guard` e ACL NTFS `(DE)` | Mitigam capturas padrão do Windows e exclusões acidentais da pasta/executável portátil enquanto o aplicativo está ativo. |
+| **Proteção da Interface & Rotas** | **CSP** restritiva (`script-src 'self'; object-src 'none'`), Sanitização HTML AST, CORS restrito e anti-path-traversal | Bloqueia execução de scripts remotos/XSS, acesso cross-origin às mídias internas (`vault://` / `pubmedia://`) e tentativas de fuga de diretório (`../`), além de travar o cofre sem desligar o PC em caso de adulteração ou força bruta. |
+
+### Boas Práticas & Modelo de Ameaça (Transparência)
+
+- **Força da Senha Mestra:** Mesmo com `Argon2id` (`128 MiB` / `4` iterações), senhas curtas ou óbvias continuam vulneráveis caso um atacante copie os arquivos do cofre para quebra offline em hardware dedicado. Use uma senha ou frase mestre longa e única.
+- **Limites do Sistema Operacional (SSDs & Mesmo Contexto de Usuário):** Travas NTFS, atributos ocultos e proteção de captura do Windows protegem contra usuários comuns e exclusões acidentais, mas **não substituem** a segurança do sistema operacional contra malwares ou atacantes com privilégios administrativos no mesmo usuário enquanto o sistema estiver comprometido, nem contra gravação por câmera externa.
+- **Foco na Qualidade da Implementação:** O modelo de segurança do LockPad prioriza correção criptográfica real (nonces de 192 bits aleatórios ou prefixados + contador único, AADs distintos por contexto, escritas atômicas, zero segredos em logs/arquivos temporários e máquina de estados rígida no P2P), sem recorrer a mecanismos invasivos como desligamento forçado do PC.
 
 ---
 
@@ -103,7 +107,7 @@ O LockPad foi construído em **Rust nativo** com foco em resistência contra ace
 
 ## Download
 
-Baixe a versão mais recente para **Windows** (`LockPad-v2.2.3-win64.zip` portátil + instalador ou `LockPad_2.2.3_x64-setup.exe`) ou **Linux** (`.AppImage`, `.deb`, `.zip`) diretamente na página de releases:
+Baixe a versão mais recente para **Windows** (`LockPad-v2.2.4-win64.zip` portátil + instalador ou `LockPad_2.2.4_x64-setup.exe`) ou **Linux** (`.AppImage`, `.deb`, `.zip`) diretamente na página de releases:
 
 - [Releases Oficiais no GitHub](https://github.com/Gartuja/LockPad/releases/latest)
 
