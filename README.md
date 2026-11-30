@@ -28,12 +28,12 @@ Notas adesivas flutuantes para **Windows** e **Linux** com cofre criptografado o
       <sub><b>Tela Principal & Notas Rápidas</b></sub>
     </td>
     <td align="center" width="33%">
-      <img src="docs/screenshots/lockpad-share.jpg" alt="Compartilhamento e Chat Privado" width="260" /><br/>
-      <sub><b>Compartilhamento & Chat Privado P2P</b></sub>
-    </td>
-    <td align="center" width="33%">
       <img src="docs/screenshots/lockpad-settings.jpg" alt="Configurações e Segurança do Cofre" width="260" /><br/>
       <sub><b>Configurações, Idioma & Segurança</b></sub>
+    </td>
+  <td align="center" width="33%">
+      <img src="docs/screenshots/lockpad-share.jpg" alt="Compartilhamento e Chat Privado" width="260" /><br/>
+      <sub><b>Compartilhamento & Chat Privado P2P</b></sub>
     </td>
   </tr>
 </table>
@@ -42,12 +42,12 @@ Notas adesivas flutuantes para **Windows** e **Linux** com cofre criptografado o
 
 ---
 
-## O que o LockPad faz
+## O que é o Lockpad?
 
-O **LockPad** foi projetado para parecer um bloco de notas adesivas moderno e leve no dia a dia, mas escondendo um **cofre criptografado de nível profissional** e um **sistema completo de transferência P2P e chat privado** sem depender de nenhum servidor de terceiros para guardar seus dados.
+O **LockPad** foi projetado para parecer um bloco de notas adesivas simples e leve no dia a dia, mas esconde um **cofre criptografado** e um **sistema completo de transferência P2P e chat privado** sem depender de nenhum servidor de terceiros para guardar seus dados.
 
 ### 1. Notas Adesivas, Mídia e Organização
-- **Temas Claro e Escuro em Português, Inglês e Espanhol:** Interface translúcida com troca instantânea de idioma (`Português`, `English`, `Español`) e tema (`Claro` / `Escuro`).
+- **Temas Claro e Escuro em Português, Inglês e Espanhol**
 - **Notas Ricas & Checklists Interativas:** Formatação com **Negrito**, *Itálico*, ~~Riscado~~ e <u>Sublinhado</u> tanto em texto livre quanto dentro de itens de lista de tarefas (`Checklists`).
 - **Personalização Completa por Nota:**
   - **10 paletas de cores**, **15 estilos de fontes** (alinhadas e com fallback nativo para Windows e Linux) e tamanho de fonte ajustável (`11px` a `26px`).
@@ -65,9 +65,6 @@ O **LockPad** foi projetado para parecer um bloco de notas adesivas moderno e le
 - **Reconexão Automática & Indicador Persistente:** Se você fechar a janela do chat enquanto espera alguém entrar, a barra inferior mostra o status `Aguardando conexão`; se a internet oscilar no meio de um envio, o LockPad tenta reconectar automaticamente na mesma sala.
 - **Chat Privado & Envio de Notas/Arquivos:** Troque mensagens em tempo real e envie arquivos locais, notas normais, notas secretas do cofre ou arquivos do cofre com escolha no destino (**Salvar em Nota Normal**, **Salvar Criptografado no Cofre** ou **Exportar para Pasta**).
 - **Histórico Criptografado de Conversas:** Conversas e arquivos compartilhados ficam salvos localmente em formato criptografado, permitindo consultar ou excluir permanentemente conversas antigas a qualquer momento.
-
-### 4. Atualizador Automático e Versão Portátil / Instalador
-- Disponível como **versão portátil** (`LockPad.exe` + `WebView2Loader.dll`), **instalador Windows** (`setup.exe`) e pacotes nativos Linux (**`.AppImage`**, **`.deb`** e **`.zip`**), com verificação automática de atualizações direto do GitHub oficial.
 
 ---
 
@@ -96,7 +93,7 @@ O LockPad foi construído em **Rust nativo** com foco em resistência contra ace
 
 - **Zero Nuvem, Zero Rastreamento:** Seus segredos nunca saem do seu computador, exceto quando você compartilha diretamente ponto a ponto com alguém de sua confiança.
 - **Discrição Total no Dia a Dia:** Para quem olha de fora, é apenas um aplicativo elegante de post-its na área de trabalho — só quem conhece a senha ou frase mestre acessa o cofre oculto.
-- **Pronto para Uso em Qualquer PC:** Leve na pasta como versão portátil protegida ou instale no sistema com menu de bandeja discreto (`Abrir LockPad` / `Fechar LockPad`).
+- **Pronto para Uso em Qualquer PC:** Leve na pasta como versão portátil protegida ou instale no sistema com menu de bandeja discreto.
 - **Compartilhamento Direto sem Intermediários:** Envie fotos, vídeos, áudios, documentos ou notas inteiras criptografadas para o cofre de outro computador em segundos.
 
 ---
