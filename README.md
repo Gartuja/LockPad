@@ -70,7 +70,7 @@ O **LockPad** foi projetado para parecer um bloco de notas adesivas simples e le
 
 ## Níveis de Segurança e Arquitetura Criptográfica
 
-O LockPad foi construído em **Rust nativo** (sem `println!` em produção e com tratamento seguro de erros sem `unwrap()` em rotas de rede ou protocolo) com foco em resistência contra acesso físico indevido, análise de memória, captura de tela, adulteração de atualizações e força bruta:
+O LockPad foi construído em **Rust nativo**com foco em resistência contra acesso físico indevido, análise de memória, captura de tela, adulteração de atualizações e força bruta.
 
 | Camada | Tecnologia Aplicada | Proteção Oferecida |
 | :--- | :--- | :--- |
@@ -95,13 +95,6 @@ O LockPad foi construído em **Rust nativo** (sem `println!` em produção e com
 - **Pronto para Uso em Qualquer PC:** Leve na pasta como versão portátil protegida ou instale no sistema com menu de bandeja discreto.
 - **Compartilhamento Direto sem Intermediários:** Envie fotos, vídeos, áudios, documentos ou notas inteiras criptografadas para o cofre de outro computador em segundos.
 
----
-
-## Download
-
-Baixe a versão mais recente para **Windows** (`LockPad-v2.2.5-win64.zip` portátil + instalador ou `LockPad_2.2.5_x64-setup.exe`, além do arquivo `SHA256SUMS-windows.txt`) ou **Linux** (`.AppImage`, `.deb`, `.zip` + `SHA256SUMS-linux.txt`) diretamente na página de releases:
-
-- [Releases Oficiais no GitHub](https://github.com/Gartuja/LockPad/releases/latest)
 
 ---
 
