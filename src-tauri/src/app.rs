@@ -234,11 +234,17 @@ fn apply_window_capture_protection(_window: &tauri::WebviewWindow, _enable: bool
 fn sync_screen_protection(app: &AppHandle, runtime: &AppRuntime) {
     let unlocked = runtime.vault.status().map(|s| s.unlocked).unwrap_or(false);
     let should_protect = unlocked && runtime.screen_protect_pref.load(Ordering::Relaxed);
+    let mut main_active = false;
     if let Some(win) = app.get_webview_window("main") {
-        let active = apply_window_capture_protection(&win, should_protect);
-        if let Ok(mut guard) = runtime.vault.inner.lock() {
-            guard.screen_protect_active = should_protect && active;
+        main_active = apply_window_capture_protection(&win, should_protect);
+    }
+    for (label, win) in app.webview_windows() {
+        if label.starts_with("note-vault-") {
+            let _ = apply_window_capture_protection(&win, should_protect);
         }
+    }
+    if let Ok(mut guard) = runtime.vault.inner.lock() {
+        guard.screen_protect_active = should_protect && main_active;
     }
 }
 
@@ -438,6 +444,7 @@ fn exit_app(app: AppHandle, state: State<Arc<AppRuntime>>) {
     app.exit(0);
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn open_note_window(
     app: AppHandle,
@@ -463,6 +470,9 @@ async fn open_note_window(
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .collect();
+    if safe_id.is_empty() {
+        return Err("ID da nota inválido.".to_string());
+    }
     let label = format!("{prefix}{safe_id}");
 
     if let Some(existing) = app.get_webview_window(&label) {
@@ -558,6 +568,9 @@ fn set_note_window_pinned(
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .collect();
+    if safe_id.is_empty() {
+        return Err("ID da nota inválido.".to_string());
+    }
     let label = format!("{prefix}{safe_id}");
     if let Ok(mut overlays) = state.pinned_overlays.lock() {
         if pinned {
@@ -598,6 +611,9 @@ fn set_note_window_desktop_widget(
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .collect();
+    if safe_id.is_empty() {
+        return Err("ID da nota inválido.".to_string());
+    }
     let label = format!("{prefix}{safe_id}");
     if let Ok(mut widgets) = state.desktop_widgets.lock() {
         if desktop_widget {
@@ -1041,6 +1057,9 @@ fn complete_uninstall_gate(allow_uninstall: bool) {
     }
 }
 
+const MAX_PROTOCOL_RANGE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_FULL_MEDIA_BYTES: u64 = 64 * 1024 * 1024;
+
 fn parse_range_header(header: &str, total: u64) -> Option<(u64, u64)> {
     let spec = header.strip_prefix("bytes=")?;
     let (start_s, end_s) = spec.split_once('-')?;
@@ -1052,19 +1071,75 @@ fn parse_range_header(header: &str, total: u64) -> Option<(u64, u64)> {
         if suffix == 0 {
             return None;
         }
-        let start = total.saturating_sub(suffix);
+        let clamped_suffix = suffix.min(MAX_PROTOCOL_RANGE_BYTES);
+        let start = total.saturating_sub(clamped_suffix);
         return Some((start, total - 1));
     }
     let start: u64 = start_s.parse().ok()?;
     let end: u64 = if end_s.is_empty() {
-        (start + 1024 * 1024 - 1).min(total - 1)
+        start
+            .saturating_add(1024 * 1024 - 1)
+            .min(total - 1)
     } else {
-        end_s.parse::<u64>().ok()?.min(total - 1)
+        end_s
+            .parse::<u64>()
+            .ok()?
+            .min(start.saturating_add(MAX_PROTOCOL_RANGE_BYTES - 1))
+            .min(total - 1)
     };
     if start > end || start >= total {
         return None;
     }
     Some((start, end))
+}
+
+fn sanitize_http_mime(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty()
+        && trimmed.len() <= 128
+        && trimmed.contains('/')
+        && !trimmed
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7f || b == b'\r' || b == b'\n')
+        && tauri::http::HeaderValue::from_str(trimmed).is_ok()
+    {
+        trimmed.to_string()
+    } else {
+        "application/octet-stream".to_string()
+    }
+}
+
+fn build_http_response(
+    status: u16,
+    mime: Option<&str>,
+    allowed_origin: Option<&str>,
+    content_range: Option<String>,
+    no_store: bool,
+    accept_ranges: bool,
+    body: Vec<u8>,
+) -> tauri::http::Response<Vec<u8>> {
+    let body_len = body.len();
+    let mut builder = tauri::http::Response::builder().status(status);
+    if let Some(m) = mime {
+        builder = builder.header("Content-Type", sanitize_http_mime(m));
+    }
+    if let Some(origin) = allowed_origin {
+        builder = builder.header("Access-Control-Allow-Origin", origin);
+    }
+    if let Some(cr) = content_range {
+        builder = builder.header("Content-Range", cr);
+    }
+    if no_store {
+        builder = builder.header("Cache-Control", "no-store, no-cache, must-revalidate");
+    }
+    if accept_ranges {
+        builder = builder
+            .header("Accept-Ranges", "bytes")
+            .header("Content-Length", body_len.to_string());
+    }
+    builder
+        .body(body)
+        .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
 }
 
 fn percent_decode_path(raw: &str) -> String {
@@ -1095,31 +1170,6 @@ fn extract_blob_id(uri_path: &str) -> String {
         .to_string()
 }
 
-#[cfg(test)]
-mod app_tests {
-    use super::{extract_blob_id, has_path_traversal};
-
-    #[test]
-    fn extract_blob_id_decodes_windows_convert_file_src_paths() {
-        assert_eq!(
-            extract_blob_id("/blob%2F123_Crazy%20frog%20Bass.mp3"),
-            "123_Crazy frog Bass.mp3"
-        );
-        assert_eq!(
-            extract_blob_id("/blob/456_habbo-habboween.gif"),
-            "456_habbo-habboween.gif"
-        );
-    }
-
-    #[test]
-    fn path_traversal_guard_catches_escape_sequences() {
-        assert!(has_path_traversal("/blob/../../etc/passwd"));
-        assert!(has_path_traversal("..\\vault.meta"));
-        assert!(has_path_traversal("abc\0def"));
-        assert!(!has_path_traversal("/blob/123_foto-limpa.png"));
-    }
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let uninstall_gate_mode = std::env::args().any(|a| a == "--uninstall-gate");
@@ -1131,27 +1181,18 @@ pub fn run() {
             let runtime = app.state::<Arc<AppRuntime>>();
 
             let Ok(allowed_origin) = validated_webview_origin(&request) else {
-                return tauri::http::Response::builder()
-                    .status(403)
-                    .body(b"Forbidden".to_vec())
-                    .unwrap();
+                return build_http_response(403, None, None, None, true, false, b"Forbidden".to_vec());
             };
 
             let raw_path = percent_decode_path(request.uri().path());
             if has_path_traversal(&raw_path) {
                 trigger_intrusion_lockdown(app, &runtime, "Vault path traversal");
-                return tauri::http::Response::builder()
-                    .status(403)
-                    .body(b"Forbidden".to_vec())
-                    .unwrap();
+                return build_http_response(403, None, None, None, true, false, b"Forbidden".to_vec());
             }
 
             let file_id = extract_blob_id(request.uri().path());
             if file_id.is_empty() {
-                return tauri::http::Response::builder()
-                    .status(404)
-                    .body(b"Not found".to_vec())
-                    .unwrap();
+                return build_http_response(404, None, None, None, true, false, b"Not found".to_vec());
             }
 
             let range_hdr = request
@@ -1165,17 +1206,19 @@ pub fn run() {
                 let guard = match runtime.vault.inner.lock() {
                     Ok(g) => g,
                     Err(_) => {
-                        return tauri::http::Response::builder()
-                            .status(500)
-                            .body(Vec::new())
-                            .unwrap();
+                        return build_http_response(500, None, None, None, true, false, Vec::new());
                     }
                 };
                 if guard.dek.is_none() {
-                    return tauri::http::Response::builder()
-                        .status(401)
-                        .body(b"Vault locked".to_vec())
-                        .unwrap();
+                    return build_http_response(
+                        401,
+                        None,
+                        None,
+                        None,
+                        true,
+                        false,
+                        b"Vault locked".to_vec(),
+                    );
                 }
                 guard.manifest.as_ref().and_then(|m| {
                     m.files
@@ -1187,65 +1230,83 @@ pub fn run() {
             };
 
             let Some(vf) = file_meta else {
-                return tauri::http::Response::builder()
-                    .status(404)
-                    .body(b"Not found".to_vec())
-                    .unwrap();
+                return build_http_response(404, None, None, None, true, false, b"Not found".to_vec());
             };
 
             let total = vf.size_bytes;
             if total == 0 {
-                return tauri::http::Response::builder()
-                    .status(200)
-                    .header("Content-Type", vf.mime_type)
-                    .header("Access-Control-Allow-Origin", allowed_origin)
-                    .header("Cache-Control", "no-store, no-cache, must-revalidate")
-                    .header("Accept-Ranges", "bytes")
-                    .body(Vec::new())
-                    .unwrap();
+                return build_http_response(
+                    200,
+                    Some(&vf.mime_type),
+                    Some(allowed_origin),
+                    None,
+                    true,
+                    true,
+                    Vec::new(),
+                );
             }
 
             if let Some(rh) = range_hdr {
                 if let Some((start, end)) = parse_range_header(&rh, total) {
-                    if let Ok((mime, total_len, data)) =
+                    if let Ok((mime, total_len, mut data)) =
                         runtime.vault.read_blob_range(&file_id, start, end)
                     {
-                        return tauri::http::Response::builder()
-                            .status(206)
-                            .header("Content-Type", mime)
-                            .header("Access-Control-Allow-Origin", allowed_origin)
-                            .header("Content-Length", data.len().to_string())
-                            .header(
-                                "Content-Range",
-                                format!("bytes {start}-{end}/{total_len}"),
-                            )
-                            .header("Accept-Ranges", "bytes")
-                            .header("Cache-Control", "no-store, no-cache, must-revalidate")
-                            .body(data)
-                            .unwrap();
+                        let body = std::mem::take(&mut *data);
+                        return build_http_response(
+                            206,
+                            Some(&mime),
+                            Some(allowed_origin),
+                            Some(format!("bytes {start}-{end}/{total_len}")),
+                            true,
+                            true,
+                            body,
+                        );
                     }
                 }
-                return tauri::http::Response::builder()
-                    .status(416)
-                    .header("Content-Range", format!("bytes */{total}"))
-                    .body(Vec::new())
-                    .unwrap();
+                return build_http_response(
+                    416,
+                    None,
+                    None,
+                    Some(format!("bytes */{total}")),
+                    true,
+                    false,
+                    Vec::new(),
+                );
+            }
+
+            if total > MAX_FULL_MEDIA_BYTES {
+                let end = (MAX_PROTOCOL_RANGE_BYTES - 1).min(total - 1);
+                return match runtime.vault.read_blob_range(&file_id, 0, end) {
+                    Ok((mime, total_len, mut data)) => {
+                        let body = std::mem::take(&mut *data);
+                        build_http_response(
+                            206,
+                            Some(&mime),
+                            Some(allowed_origin),
+                            Some(format!("bytes 0-{end}/{total_len}")),
+                            true,
+                            true,
+                            body,
+                        )
+                    }
+                    Err(_) => build_http_response(500, None, None, None, true, false, Vec::new()),
+                };
             }
 
             match runtime.vault.read_blob_range(&file_id, 0, total - 1) {
-                Ok((mime, _total_len, data)) => tauri::http::Response::builder()
-                    .status(200)
-                    .header("Content-Type", mime)
-                    .header("Access-Control-Allow-Origin", allowed_origin)
-                    .header("Content-Length", data.len().to_string())
-                    .header("Accept-Ranges", "bytes")
-                    .header("Cache-Control", "no-store, no-cache, must-revalidate")
-                    .body(data)
-                    .unwrap(),
-                Err(_) => tauri::http::Response::builder()
-                    .status(500)
-                    .body(Vec::new())
-                    .unwrap(),
+                Ok((mime, _total_len, mut data)) => {
+                    let body = std::mem::take(&mut *data);
+                    build_http_response(
+                        200,
+                        Some(&mime),
+                        Some(allowed_origin),
+                        None,
+                        true,
+                        true,
+                        body,
+                    )
+                }
+                Err(_) => build_http_response(500, None, None, None, true, false, Vec::new()),
             }
         })
         .register_uri_scheme_protocol("pubmedia", |ctx, request| {
@@ -1254,46 +1315,31 @@ pub fn run() {
             let runtime = app.state::<Arc<AppRuntime>>();
 
             let Ok(allowed_origin) = validated_webview_origin(&request) else {
-                return tauri::http::Response::builder()
-                    .status(403)
-                    .body(b"Forbidden".to_vec())
-                    .unwrap();
+                return build_http_response(403, None, None, None, false, false, b"Forbidden".to_vec());
             };
 
             let raw_decoded = percent_decode_path(request.uri().path());
             if has_path_traversal(&raw_decoded) {
                 trigger_intrusion_lockdown(app, &runtime, "Public media path traversal");
-                return tauri::http::Response::builder()
-                    .status(403)
-                    .body(b"Forbidden".to_vec())
-                    .unwrap();
+                return build_http_response(403, None, None, None, false, false, b"Forbidden".to_vec());
             }
 
             let raw_name = extract_blob_id(request.uri().path());
             if raw_name.is_empty() {
-                return tauri::http::Response::builder()
-                    .status(404)
-                    .body(b"Not found".to_vec())
-                    .unwrap();
+                return build_http_response(404, None, None, None, false, false, b"Not found".to_vec());
             }
             let safe_name = crate::vault::sanitize_filename(&raw_name);
             let data_dir = match runtime.vault.inner.lock() {
                 Ok(g) => g.data_dir.clone(),
                 Err(_) => {
-                    return tauri::http::Response::builder()
-                        .status(500)
-                        .body(Vec::new())
-                        .unwrap();
+                    return build_http_response(500, None, None, None, false, false, Vec::new());
                 }
             };
             let file_path = VaultManager::public_media_dir(&data_dir).join(&safe_name);
             let mut f = match std::fs::File::open(&file_path) {
                 Ok(f) => f,
                 Err(_) => {
-                    return tauri::http::Response::builder()
-                        .status(404)
-                        .body(b"Not found".to_vec())
-                        .unwrap();
+                    return build_http_response(404, None, None, None, false, false, b"Not found".to_vec());
                 }
             };
             let total = f.metadata().map(|m| m.len()).unwrap_or(0);
@@ -1303,13 +1349,15 @@ pub fn run() {
                 .to_string();
 
             if total == 0 {
-                return tauri::http::Response::builder()
-                    .status(200)
-                    .header("Content-Type", mime)
-                    .header("Access-Control-Allow-Origin", allowed_origin)
-                    .header("Accept-Ranges", "bytes")
-                    .body(Vec::new())
-                    .unwrap();
+                return build_http_response(
+                    200,
+                    Some(&mime),
+                    Some(allowed_origin),
+                    None,
+                    false,
+                    true,
+                    Vec::new(),
+                );
             }
 
             let range_hdr = request
@@ -1323,38 +1371,57 @@ pub fn run() {
                     let len = (end - start + 1) as usize;
                     let mut buf = vec![0u8; len];
                     if f.seek(SeekFrom::Start(start)).is_ok() && f.read_exact(&mut buf).is_ok() {
-                        return tauri::http::Response::builder()
-                            .status(206)
-                            .header("Content-Type", mime)
-                            .header("Access-Control-Allow-Origin", allowed_origin)
-                            .header("Content-Length", buf.len().to_string())
-                            .header("Content-Range", format!("bytes {start}-{end}/{total}"))
-                            .header("Accept-Ranges", "bytes")
-                            .body(buf)
-                            .unwrap();
+                        return build_http_response(
+                            206,
+                            Some(&mime),
+                            Some(allowed_origin),
+                            Some(format!("bytes {start}-{end}/{total}")),
+                            false,
+                            true,
+                            buf,
+                        );
                     }
                 }
-                return tauri::http::Response::builder()
-                    .status(416)
-                    .header("Content-Range", format!("bytes */{total}"))
-                    .body(Vec::new())
-                    .unwrap();
+                return build_http_response(
+                    416,
+                    None,
+                    None,
+                    Some(format!("bytes */{total}")),
+                    false,
+                    false,
+                    Vec::new(),
+                );
+            }
+
+            if total > MAX_FULL_MEDIA_BYTES {
+                let len = MAX_PROTOCOL_RANGE_BYTES.min(total) as usize;
+                let mut buf = vec![0u8; len];
+                return match f.read_exact(&mut buf) {
+                    Ok(()) => build_http_response(
+                        206,
+                        Some(&mime),
+                        Some(allowed_origin),
+                        Some(format!("bytes 0-{}/{total}", len - 1)),
+                        false,
+                        true,
+                        buf,
+                    ),
+                    Err(_) => build_http_response(500, None, None, None, false, false, Vec::new()),
+                };
             }
 
             let mut buf = Vec::with_capacity(total as usize);
             match f.read_to_end(&mut buf) {
-                Ok(_) => tauri::http::Response::builder()
-                    .status(200)
-                    .header("Content-Type", mime)
-                    .header("Access-Control-Allow-Origin", allowed_origin)
-                    .header("Content-Length", buf.len().to_string())
-                    .header("Accept-Ranges", "bytes")
-                    .body(buf)
-                    .unwrap(),
-                Err(_) => tauri::http::Response::builder()
-                    .status(500)
-                    .body(Vec::new())
-                    .unwrap(),
+                Ok(_) => build_http_response(
+                    200,
+                    Some(&mime),
+                    Some(allowed_origin),
+                    None,
+                    false,
+                    true,
+                    buf,
+                ),
+                Err(_) => build_http_response(500, None, None, None, false, false, Vec::new()),
             }
         })
         .setup(move |app| {
@@ -1366,7 +1433,8 @@ pub fn run() {
                 VaultManager::new(data_dir.clone())
                     .map_err(|e| format!("Failed to initialize vault: {e}"))?,
             );
-            let p2p = P2pManager::new(vault.clone());
+            let p2p = P2pManager::new(vault.clone())
+                .map_err(|e| format!("Failed to initialize P2P manager: {e}"))?;
             p2p.set_app_handle(app.handle().clone());
             if !uninstall_gate_mode {
                 p2p.ensure_lan_discovery();
@@ -1496,7 +1564,7 @@ pub fn run() {
                     }
 
                     // Check auto-lock every ~5s
-                    if tick % 14 != 0 {
+                    if !tick.is_multiple_of(14) {
                         continue;
                     }
                     let timeout = runtime_bg.auto_lock_seconds.load(Ordering::Relaxed);
@@ -1589,4 +1657,39 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running LockPad");
+}
+
+#[cfg(test)]
+mod app_tests {
+    use super::{extract_blob_id, has_path_traversal, sanitize_http_mime};
+
+    #[test]
+    fn extract_blob_id_decodes_windows_convert_file_src_paths() {
+        assert_eq!(
+            extract_blob_id("/blob%2F123_Crazy%20frog%20Bass.mp3"),
+            "123_Crazy frog Bass.mp3"
+        );
+        assert_eq!(
+            extract_blob_id("/blob/456_habbo-habboween.gif"),
+            "456_habbo-habboween.gif"
+        );
+    }
+
+    #[test]
+    fn path_traversal_guard_catches_escape_sequences() {
+        assert!(has_path_traversal("/blob/../../etc/passwd"));
+        assert!(has_path_traversal("..\\vault.meta"));
+        assert!(has_path_traversal("abc\0def"));
+        assert!(!has_path_traversal("/blob/123_foto-limpa.png"));
+    }
+
+    #[test]
+    fn mime_header_sanitizer_blocks_crlf_and_invalid_values() {
+        assert_eq!(sanitize_http_mime("video/mp4"), "video/mp4");
+        assert_eq!(
+            sanitize_http_mime("text/plain\r\nX-Injected: evil"),
+            "application/octet-stream"
+        );
+        assert_eq!(sanitize_http_mime("not-a-mime"), "application/octet-stream");
+    }
 }

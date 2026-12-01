@@ -144,7 +144,7 @@ export interface P2pTransferItem {
   bytes_transferred: number;
   done: boolean;
   source_is_vault: boolean;
-  saved_to: "public" | "vault" | "exported" | null;
+  saved_to: "public" | "vault" | "exported" | "vault_protected" | null;
 }
 
 export interface DiscoveredPeer {

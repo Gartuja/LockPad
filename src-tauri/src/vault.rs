@@ -1,9 +1,10 @@
 use crate::crypto::{
-    atomic_write, chunk_aad, chunk_nonce, decrypt_aead, derive_kek_with_params, encrypt_aead,
-    generate_recovery_key_24, normalize_recovery_key, random_bytes, recovery_pubkey_from_key,
-    unwrap_dek_with_recovery_key, wrap_dek_with_recovery_pubkey, ARGON2_DEFAULT_M_KIB,
-    ARGON2_DEFAULT_P_COST, ARGON2_DEFAULT_T_COST, ARGON2_LEGACY_M_KIB, ARGON2_LEGACY_P_COST,
-    ARGON2_LEGACY_T_COST, CHUNK_SIZE, POLY1305_TAG_LEN,
+    atomic_write, chunk_aad, chunk_nonce, create_new_private_file, decrypt_aead,
+    derive_kek_with_params, encrypt_aead, ensure_private_dir, generate_recovery_key_24,
+    normalize_recovery_key, random_bytes, recovery_pubkey_from_key, unwrap_dek_with_recovery_key,
+    wrap_dek_with_recovery_pubkey, ARGON2_DEFAULT_M_KIB, ARGON2_DEFAULT_P_COST,
+    ARGON2_DEFAULT_T_COST, ARGON2_LEGACY_M_KIB, ARGON2_LEGACY_P_COST, ARGON2_LEGACY_T_COST,
+    CHUNK_SIZE, POLY1305_TAG_LEN,
 };
 use crate::models::{
     AppPreferences, ChecklistItem, NoteAttachment, PublicStore, StickyNote, VaultFile,
@@ -39,17 +40,20 @@ pub struct VaultInner {
     pub manifest: Option<VaultManifest>,
     pub last_activity: Instant,
     pub last_stealth_attempt: Option<Instant>,
+    pub stealth_burst_misses: u32,
+    pub stealth_cooldown_until: Option<Instant>,
     pub screen_protect_active: bool,
     pub guard_handle: Option<File>,
 }
 
 pub struct VaultManager {
     pub inner: Mutex<VaultInner>,
+    pub auth_lock: Mutex<()>,
 }
 
 impl VaultManager {
     pub fn new(data_dir: PathBuf) -> Result<Self, String> {
-        fs::create_dir_all(&data_dir).map_err(|e| format!("Failed to create data dir: {e}"))?;
+        ensure_private_dir(&data_dir)?;
         let guard_handle = Self::try_open_guard(&data_dir);
         if Self::public_store_path(&data_dir).exists() {
             if let Ok(store) = Self::load_public_store(&data_dir) {
@@ -68,9 +72,12 @@ impl VaultManager {
                 manifest: None,
                 last_activity: Instant::now(),
                 last_stealth_attempt: None,
+                stealth_burst_misses: 0,
+                stealth_cooldown_until: None,
                 screen_protect_active: false,
                 guard_handle,
             }),
+            auth_lock: Mutex::new(()),
         })
     }
 
@@ -92,16 +99,20 @@ impl VaultManager {
                 .create(true)
                 .read(true)
                 .write(true)
+                .truncate(false)
                 .share_mode(1)
                 .open(&guard_path)
                 .ok()
         }
         #[cfg(not(target_os = "windows"))]
         {
+            use std::os::unix::fs::OpenOptionsExt;
             OpenOptions::new()
                 .create(true)
                 .read(true)
                 .write(true)
+                .truncate(false)
+                .mode(0o600)
                 .open(&guard_path)
                 .ok()
         }
@@ -170,6 +181,11 @@ impl VaultManager {
                 .truncate(true)
                 .open(&path)
                 .map_err(|e| format!("Open public store failed: {e}"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+            }
             f.write_all(&bytes)
                 .map_err(|e| format!("Write public store failed: {e}"))?;
             f.sync_all()
@@ -292,16 +308,15 @@ impl VaultManager {
     }
 
     pub fn setup_vault(&self, passphrase: &str) -> Result<VaultStatus, String> {
-        if passphrase.trim().len() < 4 {
-            return Err("A frase-chave deve ter pelo menos 4 caracteres.".to_string());
+        if passphrase.trim().len() < 8 {
+            return Err("A senha ou frase mestre deve ter pelo menos 8 caracteres.".to_string());
         }
         let mut guard = self.inner.lock().map_err(|_| "Lock poisoned".to_string())?;
         if Self::meta_path(&guard.data_dir).exists() {
             return Err("O cofre já está configurado.".to_string());
         }
 
-        fs::create_dir_all(Self::blobs_dir(&guard.data_dir))
-            .map_err(|e| format!("Create blobs dir failed: {e}"))?;
+        ensure_private_dir(&Self::blobs_dir(&guard.data_dir))?;
 
         let salt = random_bytes::<32>();
         let kek = derive_kek_with_params(
@@ -515,6 +530,10 @@ impl VaultManager {
     }
 
     pub fn try_unlock(&self, passphrase: &str) -> Result<bool, String> {
+        let _auth = self
+            .auth_lock
+            .lock()
+            .map_err(|_| "Auth lock poisoned".to_string())?;
         let data_dir = {
             let guard = self.inner.lock().map_err(|_| "Lock poisoned".to_string())?;
             if !Self::meta_path(&guard.data_dir).exists() {
@@ -523,44 +542,58 @@ impl VaultManager {
             guard.data_dir.clone()
         };
 
-        let dek = match Self::verify_passphrase_only(&data_dir, passphrase) {
-            Ok(d) => d,
-            Err(e) => return Err(e),
-        };
+        let dek = Self::verify_passphrase_only(&data_dir, passphrase)?;
 
         let manifest = Self::load_manifest(&data_dir, &dek)?;
         let mut guard = self.inner.lock().map_err(|_| "Lock poisoned".to_string())?;
         guard.dek = Some(dek);
         guard.manifest = Some(manifest);
         guard.last_activity = Instant::now();
+        guard.stealth_burst_misses = 0;
+        guard.stealth_cooldown_until = None;
         Ok(true)
     }
 
-    /// Silent check used by the stealth sticky-note trigger: does NOT increment failed_attempts
-    /// when a user is just typing normal notes! Only checks if the vault exists and whether the
-    /// candidate matches.
+    /// Silent check used by the stealth sticky-note trigger: serializes with `auth_lock`
+    /// and applies burst cooldowns + persistent lockout if abused rapidly.
     pub fn stealth_check_and_unlock(&self, candidate: &str) -> Result<bool, String> {
         if candidate.trim().len() < 4 {
             return Ok(false);
         }
+        let _auth = self
+            .auth_lock
+            .lock()
+            .map_err(|_| "Auth lock poisoned".to_string())?;
         let data_dir = {
             let mut guard = self.inner.lock().map_err(|_| "Lock poisoned".to_string())?;
             if guard.dek.is_some() {
                 return Ok(false);
             }
-            if let Some(prev) = guard.last_stealth_attempt {
-                if prev.elapsed().as_millis() < 120 {
+            let now = Instant::now();
+            if let Some(until) = guard.stealth_cooldown_until {
+                if now < until {
                     return Ok(false);
                 }
             }
-            guard.last_stealth_attempt = Some(Instant::now());
+            if let Some(prev) = guard.last_stealth_attempt {
+                let elapsed = prev.elapsed();
+                if elapsed >= std::time::Duration::from_secs(20) {
+                    guard.stealth_burst_misses = 0;
+                    guard.stealth_cooldown_until = None;
+                } else if elapsed.as_millis() < 120 && guard.stealth_burst_misses >= 2 {
+                    guard.stealth_burst_misses = guard.stealth_burst_misses.saturating_add(1);
+                    guard.stealth_cooldown_until = Some(now + std::time::Duration::from_secs(2));
+                    return Ok(false);
+                }
+            }
+            guard.last_stealth_attempt = Some(now);
             if !Self::meta_path(&guard.data_dir).exists() {
                 return Ok(false);
             }
             guard.data_dir.clone()
         };
 
-        let meta = match Self::load_meta(&data_dir)? {
+        let mut meta = match Self::load_meta(&data_dir)? {
             Some(m) => m,
             None => return Ok(false),
         };
@@ -590,7 +623,25 @@ impl VaultManager {
             .decode(&meta.wrapped_dek)
             .map_err(|_| "Corrupted wrapped DEK".to_string())?;
 
+        let record_stealth_miss = |meta_ref: &mut VaultMeta| {
+            if let Ok(mut guard) = self.inner.lock() {
+                guard.stealth_burst_misses = guard.stealth_burst_misses.saturating_add(1);
+                if guard.stealth_burst_misses >= 12 {
+                    let shift = (guard.stealth_burst_misses - 12).min(4);
+                    let secs = 3_u64 * (1_u64 << shift);
+                    guard.stealth_cooldown_until =
+                        Some(Instant::now() + std::time::Duration::from_secs(secs));
+                }
+                if guard.stealth_burst_misses >= 24 {
+                    meta_ref.failed_attempts = meta_ref.failed_attempts.saturating_add(1);
+                    meta_ref.lockout_until = Utc::now().timestamp() + 30;
+                    let _ = Self::save_meta(&data_dir, meta_ref);
+                }
+            }
+        };
+
         let Ok(dek_vec) = decrypt_aead(&kek, &wrapped_nonce, &wrapped_dek, AAD_DEK) else {
+            record_stealth_miss(&mut meta);
             return Ok(false);
         };
         let dek_arr: [u8; 32] = dek_vec
@@ -610,9 +661,11 @@ impl VaultManager {
             .map_err(|_| "Corrupted verifier".to_string())?;
 
         let Ok(verifier_pt) = decrypt_aead(&dek, &verifier_nonce, &verifier_ct, AAD_VERIFIER) else {
+            record_stealth_miss(&mut meta);
             return Ok(false);
         };
         if verifier_pt.as_slice() != VERIFIER_MAGIC {
+            record_stealth_miss(&mut meta);
             return Ok(false);
         }
 
@@ -621,6 +674,8 @@ impl VaultManager {
         guard.dek = Some(dek);
         guard.manifest = Some(manifest);
         guard.last_activity = Instant::now();
+        guard.stealth_burst_misses = 0;
+        guard.stealth_cooldown_until = None;
         Ok(true)
     }
 
@@ -638,9 +693,13 @@ impl VaultManager {
     }
 
     pub fn change_passphrase(&self, current: &str, new_pass: &str) -> Result<(), String> {
-        if new_pass.trim().len() < 4 {
-            return Err("A nova frase-chave deve ter pelo menos 4 caracteres.".to_string());
+        if new_pass.trim().len() < 8 {
+            return Err("A nova senha ou frase mestre deve ter pelo menos 8 caracteres.".to_string());
         }
+        let _auth = self
+            .auth_lock
+            .lock()
+            .map_err(|_| "Auth lock poisoned".to_string())?;
         let data_dir = {
             let guard = self.inner.lock().map_err(|_| "Lock poisoned".to_string())?;
             guard.data_dir.clone()
@@ -797,17 +856,13 @@ impl VaultManager {
         folder_id: Option<String>,
     ) -> Result<VaultFile, String> {
         let blobs_dir = Self::blobs_dir(data_dir);
-        fs::create_dir_all(&blobs_dir).map_err(|e| format!("Create blobs dir failed: {e}"))?;
+        ensure_private_dir(&blobs_dir)?;
 
         let blob_id = Uuid::new_v4().to_string();
         let blob_path = blobs_dir.join(format!("{blob_id}.lpb"));
         let prefix = random_bytes::<16>();
 
-        let mut out = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&blob_path)
+        let mut out = create_new_private_file(&blob_path)
             .map_err(|e| format!("Failed to create blob: {e}"))?;
 
         let mut buf = Zeroizing::new(vec![0u8; CHUNK_SIZE]);
@@ -1086,13 +1141,13 @@ impl VaultManager {
         Ok(updated)
     }
 
-    /// Reads an arbitrary plaintext byte range [start..=end] from an encrypted blob in RAM.
+    /// Reads an arbitrary plaintext byte range [start..=end] from an encrypted blob in zeroized RAM.
     pub fn read_blob_range(
         &self,
         file_id: &str,
         start: u64,
         end_inclusive: u64,
-    ) -> Result<(String, u64, Vec<u8>), String> {
+    ) -> Result<(String, u64, Zeroizing<Vec<u8>>), String> {
         let (data_dir, dek, file_meta) = {
             let mut guard = self.inner.lock().map_err(|_| "Lock poisoned".to_string())?;
             guard.last_activity = Instant::now();
@@ -1116,7 +1171,7 @@ impl VaultManager {
         };
 
         if file_meta.size_bytes == 0 {
-            return Ok((file_meta.mime_type, 0, Vec::new()));
+            return Ok((file_meta.mime_type, 0, Zeroizing::new(Vec::new())));
         }
 
         let clamped_end = end_inclusive.min(file_meta.size_bytes - 1);
@@ -1138,7 +1193,7 @@ impl VaultManager {
         let first_chunk = start / chunk_size;
         let last_chunk = clamped_end / chunk_size;
         let out_cap = (clamped_end - start + 1) as usize;
-        let mut out = Vec::with_capacity(out_cap);
+        let mut out = Zeroizing::new(Vec::with_capacity(out_cap));
 
         let disk_stride = chunk_size + POLY1305_TAG_LEN as u64;
 
@@ -1174,7 +1229,20 @@ impl VaultManager {
         Ok((file_meta.mime_type, file_meta.size_bytes, out))
     }
 
+    fn validate_export_target(dest: &Path) -> Result<(), String> {
+        if let Ok(meta) = fs::symlink_metadata(dest) {
+            if meta.file_type().is_symlink() {
+                return Err("Destino de exportação recusado (link simbólico).".to_string());
+            }
+        }
+        Ok(())
+    }
+
     pub fn export_file_to_dir(&self, file_id: &str, dest_dir: &str) -> Result<String, String> {
+        let dir_path = PathBuf::from(dest_dir);
+        if !dir_path.is_dir() {
+            return Err("Pasta de destino inválida.".to_string());
+        }
         let (data_dir, dek, vf) = {
             let guard = self.inner.lock().map_err(|_| "Lock poisoned".to_string())?;
             let dek = guard
@@ -1196,12 +1264,17 @@ impl VaultManager {
             (guard.data_dir.clone(), dek, vf)
         };
 
-        let target_path = PathBuf::from(dest_dir).join(sanitize_filename(&vf.name));
+        let target_path = dir_path.join(sanitize_filename(&vf.name));
+        Self::validate_export_target(&target_path)?;
         Self::decrypt_blob_to_path(&data_dir, &dek, &vf, &target_path)?;
         Ok(target_path.to_string_lossy().to_string())
     }
 
     pub fn export_folder_to_dir(&self, folder_id: &str, dest_dir: &str) -> Result<String, String> {
+        let dir_path_root = PathBuf::from(dest_dir);
+        if !dir_path_root.is_dir() {
+            return Err("Pasta de destino inválida.".to_string());
+        }
         let (data_dir, dek, manifest) = {
             let guard = self.inner.lock().map_err(|_| "Lock poisoned".to_string())?;
             let dek = guard
@@ -1223,7 +1296,8 @@ impl VaultManager {
             .find(|f| f.id == folder_id)
             .ok_or_else(|| "Pasta não encontrada.".to_string())?;
 
-        let root_dest = PathBuf::from(dest_dir).join(sanitize_filename(&root_folder.name));
+        let root_dest = dir_path_root.join(sanitize_filename(&root_folder.name));
+        Self::validate_export_target(&root_dest)?;
         fs::create_dir_all(&root_dest).map_err(|e| format!("Create export dir failed: {e}"))?;
 
         let mut folder_paths: HashMap<String, PathBuf> = HashMap::new();
@@ -1239,6 +1313,7 @@ impl VaultManager {
                 if let Some(pid) = &f.parent_id {
                     if let Some(parent_path) = folder_paths.get(pid).cloned() {
                         let this_path = parent_path.join(sanitize_filename(&f.name));
+                        Self::validate_export_target(&this_path)?;
                         fs::create_dir_all(&this_path)
                             .map_err(|e| format!("Create subfolder failed: {e}"))?;
                         folder_paths.insert(f.id.clone(), this_path);
@@ -1252,6 +1327,7 @@ impl VaultManager {
             if let Some(fid) = &file.folder_id {
                 if let Some(dir_path) = folder_paths.get(fid) {
                     let out_path = dir_path.join(sanitize_filename(&file.name));
+                    Self::validate_export_target(&out_path)?;
                     Self::decrypt_blob_to_path(&data_dir, &dek, file, &out_path)?;
                 }
             }
@@ -1315,6 +1391,10 @@ impl VaultManager {
         if !confirmed {
             return Err("Confirmação explícita obrigatória para apagar os dados.".to_string());
         }
+        let _auth = self
+            .auth_lock
+            .lock()
+            .map_err(|_| "Auth lock poisoned".to_string())?;
         let data_dir = {
             let guard = self.inner.lock().map_err(|_| "Lock poisoned".to_string())?;
             guard.data_dir.clone()
@@ -1441,12 +1521,17 @@ impl VaultManager {
         original_name: &str,
         dest_dir: &str,
     ) -> Result<String, String> {
+        let dir_path = PathBuf::from(dest_dir);
+        if !dir_path.is_dir() {
+            return Err("Pasta de destino inválida.".to_string());
+        }
         let guard = self.inner.lock().map_err(|_| "Lock poisoned".to_string())?;
         let src = Self::public_media_dir(&guard.data_dir).join(sanitize_filename(stored_name));
         if !src.is_file() {
             return Err("Arquivo anexo não encontrado.".to_string());
         }
-        let dest = PathBuf::from(dest_dir).join(sanitize_filename(original_name));
+        let dest = dir_path.join(sanitize_filename(original_name));
+        Self::validate_export_target(&dest)?;
         fs::copy(&src, &dest).map_err(|e| format!("Falha ao exportar anexo: {e}"))?;
         Ok(dest.to_string_lossy().to_string())
     }
@@ -1759,7 +1844,7 @@ pub fn apply_app_data_protection(data_dir: &Path) {
     if data_dir.exists() {
         let _ = std::process::Command::new("icacls")
             .args([
-                &data_dir.to_string_lossy().to_string(),
+                data_dir.to_string_lossy().as_ref(),
                 "/deny",
                 "*S-1-1-0:(DE,DC)",
             ])
@@ -1770,7 +1855,7 @@ pub fn apply_app_data_protection(data_dir: &Path) {
     if pub_path.exists() {
         let _ = std::process::Command::new("icacls")
             .args([
-                &pub_path.to_string_lossy().to_string(),
+                pub_path.to_string_lossy().as_ref(),
                 "/deny",
                 "*S-1-1-0:(DE)",
             ])
@@ -1810,7 +1895,7 @@ pub fn apply_vault_fs_protection(vault_dir: &Path, protect_exe: bool) {
         }
         let _ = std::process::Command::new("icacls")
             .args([
-                &vault_dir.to_string_lossy().to_string(),
+                vault_dir.to_string_lossy().as_ref(),
                 "/deny",
                 "*S-1-1-0:(DE)",
             ])
@@ -1844,7 +1929,7 @@ pub fn remove_vault_fs_protection(vault_dir: &Path, unprotect_exe: bool) {
     if !vault_dir.as_os_str().is_empty() && vault_dir.exists() {
         let _ = std::process::Command::new("icacls")
             .args([
-                &vault_dir.to_string_lossy().to_string(),
+                vault_dir.to_string_lossy().as_ref(),
                 "/remove:d",
                 "*S-1-1-0",
             ])
@@ -1867,7 +1952,7 @@ pub fn remove_vault_fs_protection(vault_dir: &Path, unprotect_exe: bool) {
                 if pub_path.exists() {
                     let _ = std::process::Command::new("icacls")
                         .args([
-                            &pub_path.to_string_lossy().to_string(),
+                            pub_path.to_string_lossy().as_ref(),
                             "/remove:d",
                             "*S-1-1-0",
                         ])
@@ -1876,7 +1961,7 @@ pub fn remove_vault_fs_protection(vault_dir: &Path, unprotect_exe: bool) {
                 }
                 let _ = std::process::Command::new("icacls")
                     .args([
-                        &data_dir.to_string_lossy().to_string(),
+                        data_dir.to_string_lossy().as_ref(),
                         "/remove:d",
                         "*S-1-1-0",
                     ])
@@ -2028,6 +2113,9 @@ mod tests {
         vm.verify_and_destroy_vault("frase-ultra-secreta", true, true)
             .unwrap();
         assert!(!vm.status().unwrap().exists);
+
+        // Destroying with short passphrase (< 8 chars) refuses setup cleanly
+        assert!(vm.setup_vault("1234").is_err());
 
         // Test onboarding recovery key safeguard flow + localized welcome notes + AppData protection
         let rec_key = VaultManager::generate_recovery_key();

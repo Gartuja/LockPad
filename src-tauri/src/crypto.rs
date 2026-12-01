@@ -117,10 +117,34 @@ pub fn chunk_aad(blob_id: &str, chunk_idx: u64) -> Vec<u8> {
     aad
 }
 
-/// Atomic file write: writes to a temporary sibling file, flushes to disk, then renames.
+/// Restricts a newly created directory to owner-only access on Unix systems.
+pub fn ensure_private_dir(path: &Path) -> Result<(), String> {
+    fs::create_dir_all(path).map_err(|e| format!("Failed to create dir: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+/// Opens a brand-new private file with 0o600 permissions on Unix (no umask exposure or symlink overwrite).
+pub fn create_new_private_file(path: &Path) -> Result<fs::File, String> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+        .map_err(|e| format!("Failed to create private file: {e}"))
+}
+
+/// Atomic file write: creates an exclusive sibling temp file (0o600 on Unix), flushes, and renames.
 pub fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Failed to create dir: {e}"))?;
+        ensure_private_dir(parent)?;
     }
     let tmp_name = format!(
         "{}.tmp.{}",
@@ -131,16 +155,12 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
     );
     let tmp_path = path.with_file_name(tmp_name);
     {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp_path)
-            .map_err(|e| format!("Failed to open temp file: {e}"))?;
-        f.write_all(data)
-            .map_err(|e| format!("Failed to write temp file: {e}"))?;
-        f.sync_all()
-            .map_err(|e| format!("Failed to sync temp file: {e}"))?;
+        let mut f = create_new_private_file(&tmp_path)?;
+        if let Err(e) = f.write_all(data).and_then(|_| f.sync_all()) {
+            drop(f);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Failed to write/sync temp file: {e}"));
+        }
     }
     fs::rename(&tmp_path, path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
@@ -190,10 +210,12 @@ pub fn recovery_pubkey_from_key(
     Ok(pubkey.to_bytes())
 }
 
+pub type WrappedRecoveryDek = ([u8; 32], [u8; 24], Vec<u8>);
+
 pub fn wrap_dek_with_recovery_pubkey(
     dek: &[u8; 32],
     pubkey_bytes: &[u8; 32],
-) -> Result<([u8; 32], [u8; 24], Vec<u8>), String> {
+) -> Result<WrappedRecoveryDek, String> {
     let eph_priv = StaticSecret::from(random_bytes::<32>());
     let eph_pub = PublicKey::from(&eph_priv);
     let recipient_pub = PublicKey::from(*pubkey_bytes);

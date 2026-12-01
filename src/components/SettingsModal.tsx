@@ -86,7 +86,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     e.preventDefault();
     setError(null);
     setSuccess(null);
-    if (newPass.trim().length < 4) {
+    if (newPass.trim().length < 8) {
       setError(t.passTooShort);
       return;
     }
@@ -113,6 +113,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     e.preventDefault();
     setError(null);
     setSuccess(null);
+    if (newPass.trim().length < 8) {
+      setError(t.passTooShort);
+      return;
+    }
     if (newPass !== confirmPass) {
       setError(t.passMismatch);
       return;

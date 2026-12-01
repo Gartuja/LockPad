@@ -403,7 +403,9 @@ export const ShareModal: React.FC<ShareModalProps> = ({
               {tr.saved_to ? (
                 <span className="success-banner" style={{ padding: "4px 8px", fontSize: 11 }}>
                   ✓{" "}
-                  {tr.saved_to === "vault"
+                  {tr.saved_to === "vault_protected"
+                    ? t.p2pVaultProtectedTag
+                    : tr.saved_to === "vault"
                     ? t.p2pSavedVaultTag
                     : tr.saved_to === "public"
                     ? t.p2pSavedNormalTag
@@ -961,7 +963,7 @@ export const ShareModal: React.FC<ShareModalProps> = ({
                     busy ||
                     snapshot.status === "connecting" ||
                     !hostInput.trim() ||
-                    pinInput.trim().length < 4
+                    pinInput.trim().length < 6
                   }
                 >
                   <Lock size={14} />

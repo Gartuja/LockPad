@@ -1,5 +1,6 @@
 use crate::crypto::{
-    atomic_write, decrypt_aead, encrypt_aead, random_bytes, CHUNK_SIZE,
+    atomic_write, decrypt_aead, derive_kek, encrypt_aead, ensure_private_dir, random_bytes,
+    CHUNK_SIZE,
 };
 use crate::models::{ChecklistItem, StickyNote, VaultManifest};
 use crate::vault::{apply_vault_fs_protection, classify_mime, sanitize_filename, VaultManager};
@@ -10,11 +11,11 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use uuid::Uuid;
@@ -26,6 +27,8 @@ pub const P2P_DISCOVERY_PORT: u16 = 47383;
 const P2P_MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
 const WEBRTC_CHUNK_SIZE: usize = 32 * 1024;
 const P2P_MAX_INCOMING_BYTES: u64 = 512 * 1024 * 1024;
+const P2P_MAX_DISCOVERED_PEERS: usize = 64;
+const P2P_IDLE_TIMEOUT_ERR: &str = "__LP2P_IDLE_TIMEOUT__";
 const PIN_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
 const FRAME_AUTH_VERIFY: u8 = 0x01;
@@ -147,6 +150,8 @@ struct IncomingBlob {
     name: String,
     mime_type: String,
     size_bytes: u64,
+    source_is_vault: bool,
+    completed: bool,
     data: Zeroizing<Vec<u8>>,
 }
 
@@ -268,8 +273,8 @@ pub struct P2pManager {
 }
 
 pub fn generate_pairing_code() -> String {
-    let bytes = random_bytes::<6>();
-    let mut s = String::with_capacity(6);
+    let bytes = random_bytes::<8>();
+    let mut s = String::with_capacity(8);
     for b in bytes {
         let idx = (b as usize) % PIN_ALPHABET.len();
         s.push(PIN_ALPHABET[idx] as char);
@@ -318,6 +323,9 @@ fn default_device_name() -> String {
         .unwrap_or_else(|_| "LockPad-PC".to_string())
 }
 
+type SessionKeys = (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>, String);
+
+#[allow(clippy::too_many_arguments)]
 fn derive_session_keys(
     my_secret: &StaticSecret,
     my_pub: &[u8; 32],
@@ -328,10 +336,10 @@ fn derive_session_keys(
     guest_name: &str,
     pairing_code: &str,
     i_am_host: bool,
-) -> Result<(Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>, String), String> {
+) -> Result<SessionKeys, String> {
     let norm_pin = normalize_pairing_code(pairing_code);
-    if norm_pin.len() < 4 {
-        return Err("Código de pareamento inválido.".to_string());
+    if norm_pin.len() < 6 {
+        return Err("Código de pareamento inválido (mínimo 6 caracteres).".to_string());
     }
 
     let peer_pub = PublicKey::from(*peer_pub_bytes);
@@ -343,13 +351,16 @@ fn derive_session_keys(
         (peer_pub_bytes, my_pub)
     };
 
-    let mut psk_h = Sha256::new();
-    psk_h.update(b"lockpad-p2p-psk-v1|");
-    psk_h.update(norm_pin.as_bytes());
-    let auth_psk = psk_h.finalize();
+    // Harden PSK with Argon2id salted by both session ephemeral salts to resist offline MITM PIN cracking
+    let mut kdf_salt = [0u8; 32];
+    kdf_salt[..16].copy_from_slice(host_salt);
+    kdf_salt[16..].copy_from_slice(guest_salt);
+    let mut psk_input = Zeroizing::new(format!("lockpad-p2p-psk-v2|{norm_pin}"));
+    let auth_psk = derive_kek(&psk_input, &kdf_salt)?;
+    let _ = &mut psk_input;
 
     let mut tr_h = Sha256::new();
-    tr_h.update(b"LP2P-TRANSCRIPT-V1|");
+    tr_h.update(b"LP2P-TRANSCRIPT-V2|");
     tr_h.update(host_pub);
     tr_h.update(guest_pub);
     tr_h.update(host_salt);
@@ -360,24 +371,24 @@ fn derive_session_keys(
     let transcript = tr_h.finalize();
 
     let mut h2g_h = Sha256::new();
-    h2g_h.update(b"LP2P-H2G-KEY-V1|");
+    h2g_h.update(b"LP2P-H2G-KEY-V2|");
     h2g_h.update(shared.as_bytes());
-    h2g_h.update(&auth_psk);
-    h2g_h.update(&transcript);
+    h2g_h.update(auth_psk.as_ref());
+    h2g_h.update(transcript);
     let h2g_arr: [u8; 32] = h2g_h.finalize().into();
 
     let mut g2h_h = Sha256::new();
-    g2h_h.update(b"LP2P-G2H-KEY-V1|");
+    g2h_h.update(b"LP2P-G2H-KEY-V2|");
     g2h_h.update(shared.as_bytes());
-    g2h_h.update(&auth_psk);
-    g2h_h.update(&transcript);
+    g2h_h.update(auth_psk.as_ref());
+    g2h_h.update(transcript);
     let g2h_arr: [u8; 32] = g2h_h.finalize().into();
 
     let mut sas_h = Sha256::new();
-    sas_h.update(b"LP2P-SAS-V1|");
+    sas_h.update(b"LP2P-SAS-V2|");
     sas_h.update(shared.as_bytes());
-    sas_h.update(&auth_psk);
-    sas_h.update(&transcript);
+    sas_h.update(auth_psk.as_ref());
+    sas_h.update(transcript);
     let sas_bytes = sas_h.finalize();
     let num = u32::from_be_bytes([sas_bytes[0], sas_bytes[1], sas_bytes[2], sas_bytes[3]])
         % 1_000_000;
@@ -391,37 +402,59 @@ fn derive_session_keys(
 }
 
 fn generate_online_room_code() -> String {
-    let bytes = random_bytes::<8>();
-    let mut part1 = String::with_capacity(4);
-    let mut part2 = String::with_capacity(4);
+    let bytes = random_bytes::<12>();
+    let mut p1 = String::with_capacity(4);
+    let mut p2 = String::with_capacity(4);
+    let mut p3 = String::with_capacity(4);
     for (i, b) in bytes.iter().enumerate() {
         let ch = PIN_ALPHABET[(*b as usize) % PIN_ALPHABET.len()] as char;
         if i < 4 {
-            part1.push(ch);
+            p1.push(ch);
+        } else if i < 8 {
+            p2.push(ch);
         } else {
-            part2.push(ch);
+            p3.push(ch);
         }
     }
-    format!("LP-{part1}-{part2}")
+    format!("LP-{p1}-{p2}-{p3}")
 }
+
+type SignalKeyCache = Mutex<Option<(String, String, Zeroizing<[u8; 32]>)>>;
 
 fn signal_topic_and_key(room_code: &str) -> Result<(String, Zeroizing<[u8; 32]>), String> {
     let norm = normalize_pairing_code(room_code);
     if norm.len() < 6 {
         return Err("Código da sala inválido.".to_string());
     }
+    static SIG_CACHE: OnceLock<SignalKeyCache> = OnceLock::new();
+    let cache = SIG_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((cached_norm, cached_topic, cached_key)) = guard.as_ref() {
+            if *cached_norm == norm {
+                return Ok((cached_topic.clone(), cached_key.clone()));
+            }
+        }
+    }
+
     let mut t_hasher = Sha256::new();
-    t_hasher.update(b"LP2P-TOPIC-V1|");
+    t_hasher.update(b"LP2P-TOPIC-V2|");
     t_hasher.update(norm.as_bytes());
     let t_digest = t_hasher.finalize();
     let hex_prefix: String = t_digest[..12].iter().map(|b| format!("{b:02x}")).collect();
+    let topic = format!("lp2p-{hex_prefix}");
 
-    let mut k_hasher = Sha256::new();
-    k_hasher.update(b"LP2P-SIG-V1|");
-    k_hasher.update(norm.as_bytes());
-    let k_arr: [u8; 32] = k_hasher.finalize().into();
+    let mut salt_hasher = Sha256::new();
+    salt_hasher.update(b"LP2P-SIG-SALT-V2|");
+    salt_hasher.update(topic.as_bytes());
+    let kdf_salt: [u8; 32] = salt_hasher.finalize().into();
 
-    Ok((format!("lp2p-{hex_prefix}"), Zeroizing::new(k_arr)))
+    let sig_secret = Zeroizing::new(format!("LP2P-SIG-V2|{norm}"));
+    let derived_key = derive_kek(&sig_secret, &kdf_salt)?;
+
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((norm, topic.clone(), derived_key.clone()));
+    }
+    Ok((topic, derived_key))
 }
 
 fn signal_encrypt(room_code: &str, role: &str, payload_json: &str) -> Result<(String, String), String> {
@@ -476,8 +509,9 @@ pub fn signal_poll(
     expected_role: String,
     seen_ids: Vec<String>,
 ) -> Result<Option<SignalPollResult>, String> {
+    const MAX_SIGNAL_RESP_BYTES: u64 = 1024 * 1024;
     let (topic, _key) = signal_topic_and_key(&room_code)?;
-    let url = format!("https://ntfy.sh/{topic}/json?poll=1&since=30m");
+    let url = format!("https://ntfy.sh/{topic}/json?poll=1&since=10m");
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(12))
         .build()
@@ -489,12 +523,22 @@ pub fn signal_poll(
     if !resp.status().is_success() {
         return Err(format!("Servidor de sinalização retornou HTTP {}", resp.status()));
     }
-    let text = resp
-        .text()
+    if let Some(len) = resp.content_length() {
+        if len > MAX_SIGNAL_RESP_BYTES {
+            return Err("Resposta de sinalização excede o limite de segurança.".to_string());
+        }
+    }
+    let mut body_bytes = Vec::new();
+    resp.take(MAX_SIGNAL_RESP_BYTES + 1)
+        .read_to_end(&mut body_bytes)
         .map_err(|e| format!("Falha ao ler resposta de sinalização: {e}"))?;
+    if body_bytes.len() as u64 > MAX_SIGNAL_RESP_BYTES {
+        return Err("Resposta de sinalização excede o limite de segurança.".to_string());
+    }
+    let text = String::from_utf8_lossy(&body_bytes);
 
     let mut latest: Option<SignalPollResult> = None;
-    for line in text.lines() {
+    for line in text.lines().take(512) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -688,23 +732,55 @@ fn write_encrypted_frame(
     stream.flush().map_err(|e| format!("Flush error: {e}"))
 }
 
+fn read_exact_frame_bytes(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    stop: Option<&AtomicBool>,
+    allow_idle_before_first: bool,
+) -> Result<(), String> {
+    let mut read_total = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while read_total < buf.len() {
+        if let Some(flag) = stop {
+            if flag.load(Ordering::Relaxed) {
+                return Err("Session stopped".to_string());
+            }
+        }
+        match stream.read(&mut buf[read_total..]) {
+            Ok(0) => return Err("Connection closed".to_string()),
+            Ok(n) => read_total += n,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                if allow_idle_before_first && read_total == 0 {
+                    return Err(P2P_IDLE_TIMEOUT_ERR.to_string());
+                }
+                if Instant::now() >= deadline {
+                    return Err("Recv frame timed out".to_string());
+                }
+            }
+            Err(e) => return Err(format!("Recv error: {e}")),
+        }
+    }
+    Ok(())
+}
+
 fn read_encrypted_frame(
     stream: &mut TcpStream,
     key: &[u8; 32],
     seq: &mut u64,
+    stop: Option<&AtomicBool>,
+    allow_idle_before_first: bool,
 ) -> Result<(u8, Zeroizing<Vec<u8>>), String> {
     let mut len_buf = [0u8; 4];
-    stream
-        .read_exact(&mut len_buf)
-        .map_err(|e| format!("Recv header error: {e}"))?;
+    read_exact_frame_bytes(stream, &mut len_buf, stop, allow_idle_before_first)?;
     let frame_len = u32::from_be_bytes(len_buf) as usize;
-    if frame_len < 24 + 16 + 1 || frame_len > P2P_MAX_FRAME_LEN {
+    if !(24 + 16 + 1..=P2P_MAX_FRAME_LEN).contains(&frame_len) {
         return Err("Invalid frame length".to_string());
     }
     let mut raw = vec![0u8; frame_len];
-    stream
-        .read_exact(&mut raw)
-        .map_err(|e| format!("Recv body error: {e}"))?;
+    read_exact_frame_bytes(stream, &mut raw, stop, false)?;
     open_encrypted_packet(key, seq, &raw)
 }
 
@@ -714,8 +790,9 @@ fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
     use windows_sys::Win32::Security::Cryptography::{
         CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
+    let cb_len = u32::try_from(plain.len()).map_err(|_| "DPAPI input too large".to_string())?;
     let in_blob = CRYPT_INTEGER_BLOB {
-        cbData: plain.len() as u32,
+        cbData: cb_len,
         pbData: plain.as_ptr() as *mut u8,
     };
     let mut out_blob = CRYPT_INTEGER_BLOB {
@@ -750,8 +827,9 @@ fn dpapi_unprotect(cipher: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
     use windows_sys::Win32::Security::Cryptography::{
         CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
+    let cb_len = u32::try_from(cipher.len()).map_err(|_| "DPAPI cipher too large".to_string())?;
     let in_blob = CRYPT_INTEGER_BLOB {
-        cbData: cipher.len() as u32,
+        cbData: cb_len,
         pbData: cipher.as_ptr() as *mut u8,
     };
     let mut out_blob = CRYPT_INTEGER_BLOB {
@@ -772,16 +850,22 @@ fn dpapi_unprotect(cipher: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
     if ok == 0 || out_blob.pbData.is_null() {
         return Err("DPAPI unprotect failed".to_string());
     }
-    let slice = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
+    let out_len = out_blob.cbData as usize;
+    let slice = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_len) };
     let res = Zeroizing::new(slice.to_vec());
     unsafe {
+        // Zero Windows DPAPI plaintext heap buffer before freeing it
+        for i in 0..out_len {
+            std::ptr::write_volatile(out_blob.pbData.add(i), 0);
+        }
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
         LocalFree(out_blob.pbData as *mut _);
     }
     Ok(res)
 }
 
 fn ensure_history_key(hist_dir: &Path) -> Option<Zeroizing<[u8; 32]>> {
-    let _ = fs::create_dir_all(hist_dir.join("blobs"));
+    let _ = ensure_private_dir(&hist_dir.join("blobs"));
     if !cfg!(test) {
         apply_vault_fs_protection(hist_dir, false);
     }
@@ -801,6 +885,11 @@ fn ensure_history_key(hist_dir: &Path) -> Option<Zeroizing<[u8; 32]>> {
         }
         #[cfg(not(target_os = "windows"))]
         {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
+            }
             if raw.len() == 32 {
                 let mut arr = [0u8; 32];
                 arr.copy_from_slice(&raw);
@@ -810,19 +899,17 @@ fn ensure_history_key(hist_dir: &Path) -> Option<Zeroizing<[u8; 32]>> {
         }
     }
 
-    let key = random_bytes::<32>();
+    let key = Zeroizing::new(random_bytes::<32>());
     #[cfg(target_os = "windows")]
     {
-        let sealed = dpapi_protect(&key).ok()?;
+        let sealed = dpapi_protect(&*key).ok()?;
         atomic_write(&key_path, &sealed).ok()?;
     }
     #[cfg(not(target_os = "windows"))]
     {
-        use std::os::unix::fs::PermissionsExt;
-        atomic_write(&key_path, &key).ok()?;
-        let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
+        atomic_write(&key_path, &*key).ok()?;
     }
-    Some(Zeroizing::new(key))
+    Some(key)
 }
 
 fn load_encrypted_history(hist_dir: &Path, key: &[u8; 32]) -> Vec<SavedP2pConversation> {
@@ -846,8 +933,8 @@ fn save_encrypted_history(
     key: &[u8; 32],
     convs: &[SavedP2pConversation],
 ) -> Result<(), String> {
-    let _ = fs::create_dir_all(hist_dir);
-    let json = serde_json::to_vec(convs).map_err(|e| e.to_string())?;
+    let _ = ensure_private_dir(hist_dir);
+    let json = Zeroizing::new(serde_json::to_vec(convs).map_err(|e| e.to_string())?);
     let nonce = random_bytes::<24>();
     let ct = encrypt_aead(key, &nonce, &json, b"LP2P-HISTORY-V1")?;
     let mut out = Vec::with_capacity(24 + ct.len());
@@ -862,7 +949,7 @@ fn save_encrypted_history(
 
 fn store_encrypted_blob(hist_dir: &Path, key: &[u8; 32], blob_id: &str, data: &[u8]) -> Result<(), String> {
     let blobs_dir = hist_dir.join("blobs");
-    fs::create_dir_all(&blobs_dir).map_err(|e| e.to_string())?;
+    ensure_private_dir(&blobs_dir)?;
     let safe_id = sanitize_filename(blob_id);
     let aad = format!("LP2P-BLOB-V1|{safe_id}");
     let nonce = random_bytes::<24>();
@@ -898,6 +985,32 @@ fn delete_encrypted_blob(hist_dir: &Path, blob_id: &str) {
     }
 }
 
+fn redact_transfer_for_disk(tr: &P2pTransferItem) -> P2pTransferItem {
+    if !tr.source_is_vault {
+        return tr.clone();
+    }
+    P2pTransferItem {
+        id: tr.id.clone(),
+        direction: tr.direction.clone(),
+        kind: tr.kind.clone(),
+        title: "🔒 Item do Cofre (protegido)".to_string(),
+        note_content: String::new(),
+        color: tr.color.clone(),
+        is_checklist: false,
+        checklist: Vec::new(),
+        attachments: Vec::new(),
+        size_bytes: tr.size_bytes,
+        bytes_transferred: tr.bytes_transferred,
+        done: tr.done,
+        source_is_vault: true,
+        saved_to: Some(
+            tr.saved_to
+                .clone()
+                .unwrap_or_else(|| "vault_protected".to_string()),
+        ),
+    }
+}
+
 fn persist_active_conversation_locked(g: &mut P2pInner) {
     let Some(ref conv_id) = g.current_conv_id else {
         return;
@@ -910,6 +1023,8 @@ fn persist_active_conversation_locked(g: &mut P2pInner) {
         .peer_name
         .clone()
         .unwrap_or_else(|| "Peer".to_string());
+    let disk_transfers: Vec<P2pTransferItem> =
+        g.transfers.iter().map(redact_transfer_for_disk).collect();
     if let Some(pos) = g.conversations.iter().position(|c| &c.id == conv_id) {
         let c = &mut g.conversations[pos];
         c.peer_name = peer;
@@ -917,7 +1032,7 @@ fn persist_active_conversation_locked(g: &mut P2pInner) {
         c.mode = g.mode.clone();
         c.updated_at = now;
         c.messages = g.messages.clone();
-        c.transfers = g.transfers.clone();
+        c.transfers = disk_transfers;
     } else {
         g.conversations.insert(
             0,
@@ -929,7 +1044,7 @@ fn persist_active_conversation_locked(g: &mut P2pInner) {
                 created_at: now.clone(),
                 updated_at: now,
                 messages: g.messages.clone(),
-                transfers: g.transfers.clone(),
+                transfers: disk_transfers,
             },
         );
     }
@@ -940,10 +1055,21 @@ fn persist_active_conversation_locked(g: &mut P2pInner) {
     }
 }
 
+type TransferPayload = (P2pTransferItem, Vec<(String, String, Zeroizing<Vec<u8>>)>);
+
 impl P2pManager {
-    pub fn new(vault: Arc<VaultManager>) -> Arc<Self> {
+    fn lock_inner(&self) -> Result<MutexGuard<'_, P2pInner>, String> {
+        self.inner
+            .lock()
+            .map_err(|_| "P2P state lock poisoned".to_string())
+    }
+
+    pub fn new(vault: Arc<VaultManager>) -> Result<Arc<Self>, String> {
         let hist_dir = {
-            let vg = vault.inner.lock().unwrap();
+            let vg = vault
+                .inner
+                .lock()
+                .map_err(|_| "Vault lock poisoned".to_string())?;
             vg.data_dir.join("p2p_history")
         };
         let hist_key = ensure_history_key(&hist_dir);
@@ -953,7 +1079,7 @@ impl P2pManager {
             .unwrap_or_default();
         conversations.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
 
-        Arc::new(Self {
+        Ok(Arc::new(Self {
             vault,
             inner: Mutex::new(P2pInner {
                 instance_id: Uuid::new_v4().to_string(),
@@ -983,7 +1109,7 @@ impl P2pManager {
                 app_handle: None,
                 webrtc_session: None,
             }),
-        })
+        }))
     }
 
     pub fn set_app_handle(&self, handle: AppHandle) {
@@ -993,7 +1119,25 @@ impl P2pManager {
     }
 
     pub fn snapshot(&self) -> P2pSnapshot {
-        let mut g = self.inner.lock().unwrap();
+        let Ok(mut g) = self.inner.lock() else {
+            return P2pSnapshot {
+                status: "idle".to_string(),
+                mode: "online".to_string(),
+                device_name: "LockPad".to_string(),
+                port: P2P_DEFAULT_PORT,
+                local_ips: Vec::new(),
+                pairing_code: String::new(),
+                peer_name: None,
+                sas_code: None,
+                error: Some("Estado P2P indisponível (lock poisoned).".to_string()),
+                reconnect_prompt_room: None,
+                reconnect_prompt_is_host: false,
+                discovered_peers: Vec::new(),
+                messages: Vec::new(),
+                transfers: Vec::new(),
+                conversations: Vec::new(),
+            };
+        };
         let now = Instant::now();
         g.discovered.retain(|_, p| {
             p.last_seen
@@ -1030,7 +1174,9 @@ impl P2pManager {
 
     pub fn ensure_lan_discovery(self: &Arc<Self>) {
         let already_running = {
-            let g = self.inner.lock().unwrap();
+            let Ok(g) = self.inner.lock() else {
+                return;
+            };
             g.discovery_stop
                 .as_ref()
                 .map(|s| !s.load(Ordering::Relaxed))
@@ -1041,7 +1187,9 @@ impl P2pManager {
         }
         let stop = Arc::new(AtomicBool::new(false));
         {
-            let mut g = self.inner.lock().unwrap();
+            let Ok(mut g) = self.inner.lock() else {
+                return;
+            };
             g.discovery_stop = Some(stop.clone());
         }
 
@@ -1061,14 +1209,17 @@ impl P2pManager {
                 if let Some(ref s) = bcast_sock {
                     if last_bcast.elapsed() >= Duration::from_secs(2) {
                         let beacon_opt = {
-                            let g = mgr.inner.lock().unwrap();
-                            if g.status == "hosting" && g.mode == "lan" {
-                                Some(LanBeacon {
-                                    app: "lockpad-p2p-v1".to_string(),
-                                    id: g.instance_id.clone(),
-                                    name: g.device_name.clone(),
-                                    port: g.port,
-                                })
+                            if let Ok(g) = mgr.inner.lock() {
+                                if g.status == "hosting" && g.mode == "lan" {
+                                    Some(LanBeacon {
+                                        app: "lockpad-p2p-v1".to_string(),
+                                        id: g.instance_id.clone(),
+                                        name: g.device_name.clone(),
+                                        port: g.port,
+                                    })
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
                             }
@@ -1089,19 +1240,32 @@ impl P2pManager {
                     let mut buf = [0u8; 512];
                     if let Ok((len, src)) = s.recv_from(&mut buf) {
                         if let Ok(b) = serde_json::from_slice::<LanBeacon>(&buf[..len]) {
-                            if b.app == "lockpad-p2p-v1" {
+                            if b.app == "lockpad-p2p-v1" && b.port > 0 {
+                                let clean_id: String = b.id.chars().take(48).collect();
+                                let clean_name: String = b.name.trim().chars().take(32).collect();
                                 let changed = {
-                                    let mut g = mgr.inner.lock().unwrap();
-                                    if b.id != g.instance_id {
-                                        let peer = DiscoveredPeer {
-                                            id: b.id.clone(),
-                                            name: b.name,
-                                            ip: src.ip().to_string(),
-                                            port: b.port,
-                                            last_seen: Some(Instant::now()),
-                                        };
-                                        g.discovered.insert(b.id, peer);
-                                        true
+                                    if let Ok(mut g) = mgr.inner.lock() {
+                                        if !clean_id.is_empty()
+                                            && clean_id != g.instance_id
+                                            && (g.discovered.contains_key(&clean_id)
+                                                || g.discovered.len() < P2P_MAX_DISCOVERED_PEERS)
+                                        {
+                                            let peer = DiscoveredPeer {
+                                                id: clean_id.clone(),
+                                                name: if clean_name.is_empty() {
+                                                    "Peer".to_string()
+                                                } else {
+                                                    clean_name
+                                                },
+                                                ip: src.ip().to_string(),
+                                                port: b.port,
+                                                last_seen: Some(Instant::now()),
+                                            };
+                                            g.discovered.insert(clean_id, peer);
+                                            true
+                                        } else {
+                                            false
+                                        }
                                     } else {
                                         false
                                     }
@@ -1121,7 +1285,9 @@ impl P2pManager {
 
     pub fn stop_session(self: &Arc<Self>, clear_history: bool) {
         let out_tx = {
-            let mut g = self.inner.lock().unwrap();
+            let Ok(mut g) = self.inner.lock() else {
+                return;
+            };
             persist_active_conversation_locked(&mut g);
             if let Some(stop) = g.session_stop.take() {
                 stop.store(true, Ordering::Relaxed);
@@ -1173,7 +1339,7 @@ impl P2pManager {
         let ips = detect_local_ips();
 
         {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.lock_inner()?;
             if let Some(n) = device_name.filter(|s| !s.trim().is_empty()) {
                 g.device_name = n.trim().chars().take(32).collect();
             }
@@ -1195,41 +1361,43 @@ impl P2pManager {
                     Ok((stream, _addr)) => {
                         let _ = stream.set_nonblocking(false);
                         let (my_name, pin) = {
-                            let g = mgr.inner.lock().unwrap();
+                            let Ok(g) = mgr.inner.lock() else {
+                                break;
+                            };
                             (g.device_name.clone(), g.pairing_code.clone())
                         };
                         match mgr.run_authenticated_session(stream, true, &my_name, &pin, stop.clone()) {
                             Ok(()) => {
-                                let mut g = mgr.inner.lock().unwrap();
-                                if !stop.load(Ordering::Relaxed) && g.status == "connected" {
-                                    g.status = "hosting".to_string();
-                                    g.peer_name = None;
-                                    g.sas_code = None;
-                                    g.out_tx = None;
+                                if let Ok(mut g) = mgr.inner.lock() {
+                                    if !stop.load(Ordering::Relaxed) && g.status == "connected" {
+                                        g.status = "hosting".to_string();
+                                        g.peer_name = None;
+                                        g.sas_code = None;
+                                        g.out_tx = None;
+                                    }
                                 }
-                                drop(g);
                                 mgr.emit_update();
                             }
                             Err(err) => {
-                                let mut g = mgr.inner.lock().unwrap();
-                                g.failed_auth_attempts += 1;
-                                if g.failed_auth_attempts >= 5 {
-                                    g.pairing_code = generate_pairing_code();
-                                    g.failed_auth_attempts = 0;
-                                    g.error = Some(
-                                        "Muitas tentativas inválidas. Código de pareamento rotacionado por segurança."
-                                            .to_string(),
-                                    );
-                                } else if !stop.load(Ordering::Relaxed) {
-                                    g.error = Some(err);
+                                if let Ok(mut g) = mgr.inner.lock() {
+                                    g.failed_auth_attempts += 1;
+                                    if g.failed_auth_attempts >= 5 {
+                                        g.pairing_code = generate_pairing_code();
+                                        g.failed_auth_attempts = 0;
+                                        g.error = Some(
+                                            "Muitas tentativas inválidas. Código de pareamento rotacionado por segurança."
+                                                .to_string(),
+                                        );
+                                    } else if !stop.load(Ordering::Relaxed) {
+                                        g.error = Some(err);
+                                    }
+                                    if !stop.load(Ordering::Relaxed) {
+                                        g.status = "hosting".to_string();
+                                        g.peer_name = None;
+                                        g.sas_code = None;
+                                        g.out_tx = None;
+                                    }
                                 }
-                                if !stop.load(Ordering::Relaxed) {
-                                    g.status = "hosting".to_string();
-                                    g.peer_name = None;
-                                    g.sas_code = None;
-                                    g.out_tx = None;
-                                }
-                                drop(g);
                                 mgr.emit_update();
                             }
                         }
@@ -1259,14 +1427,14 @@ impl P2pManager {
             return Err("Informe o IP ou endereço do computador.".to_string());
         }
         let norm_pin = normalize_pairing_code(&pairing_code);
-        if norm_pin.len() < 4 {
-            return Err("Informe o código de pareamento.".to_string());
+        if norm_pin.len() < 6 {
+            return Err("Informe o código de pareamento (mínimo 6 caracteres).".to_string());
         }
 
         self.stop_session(true);
         let stop = Arc::new(AtomicBool::new(false));
         let my_name = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.lock_inner()?;
             if let Some(n) = device_name.filter(|s| !s.trim().is_empty()) {
                 g.device_name = n.trim().chars().take(32).collect();
             }
@@ -1281,28 +1449,42 @@ impl P2pManager {
         let target = format!("{host_trimmed}:{port}");
         let mgr = self.clone();
         std::thread::spawn(move || {
-            let stream = match TcpStream::connect(&target) {
-                Ok(s) => s,
-                Err(e) => {
-                    let mut g = mgr.inner.lock().unwrap();
-                    g.status = "idle".to_string();
-                    g.error = Some(format!("Falha ao conectar em {target}: {e}"));
-                    drop(g);
+            let addr_res = target
+                .to_socket_addrs()
+                .ok()
+                .and_then(|mut it| it.next());
+            let stream = match addr_res {
+                Some(addr) => match TcpStream::connect_timeout(&addr, Duration::from_secs(8)) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        if let Ok(mut g) = mgr.inner.lock() {
+                            g.status = "idle".to_string();
+                            g.error = Some(format!("Falha ao conectar em {target}: {e}"));
+                        }
+                        mgr.emit_update();
+                        return;
+                    }
+                },
+                None => {
+                    if let Ok(mut g) = mgr.inner.lock() {
+                        g.status = "idle".to_string();
+                        g.error = Some(format!("Endereço P2P inválido: {target}"));
+                    }
                     mgr.emit_update();
                     return;
                 }
             };
             if let Err(err) = mgr.run_authenticated_session(stream, false, &my_name, &norm_pin, stop.clone()) {
-                let mut g = mgr.inner.lock().unwrap();
-                if !stop.load(Ordering::Relaxed) {
-                    g.status = "idle".to_string();
-                    g.peer_name = None;
-                    g.sas_code = None;
-                    g.out_tx = None;
-                    g.error = Some(err);
+                if let Ok(mut g) = mgr.inner.lock() {
+                    if !stop.load(Ordering::Relaxed) {
+                        g.status = "idle".to_string();
+                        g.peer_name = None;
+                        g.sas_code = None;
+                        g.out_tx = None;
+                        g.error = Some(err);
+                    }
                 }
-            } else {
-                let mut g = mgr.inner.lock().unwrap();
+            } else if let Ok(mut g) = mgr.inner.lock() {
                 if !stop.load(Ordering::Relaxed) {
                     g.status = "idle".to_string();
                     g.peer_name = None;
@@ -1324,7 +1506,7 @@ impl P2pManager {
         pairing_code: &str,
         stop: Arc<AtomicBool>,
     ) -> Result<(), String> {
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
 
         let my_secret = StaticSecret::from(random_bytes::<32>());
@@ -1346,6 +1528,7 @@ impl P2pManager {
             (&peer_salt, &my_salt, peer_name.as_str(), my_name)
         };
 
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(8)));
         let (tx_key, rx_key, sas) = derive_session_keys(
             &my_secret,
             &my_pub,
@@ -1361,8 +1544,9 @@ impl P2pManager {
         let mut tx_seq = 0u64;
         let mut rx_seq = 0u64;
         write_encrypted_frame(&mut stream, &tx_key, &mut tx_seq, FRAME_AUTH_VERIFY, b"OK-LP2P-V1")?;
-        let (vf_type, vf_body) = read_encrypted_frame(&mut stream, &rx_key, &mut rx_seq)
-            .map_err(|_| "Código de pareamento incorreto ou handshake rejeitado.".to_string())?;
+        let (vf_type, vf_body) =
+            read_encrypted_frame(&mut stream, &rx_key, &mut rx_seq, Some(&stop), false)
+                .map_err(|_| "Código de pareamento incorreto ou handshake rejeitado.".to_string())?;
         if vf_type != FRAME_AUTH_VERIFY || vf_body.as_slice() != b"OK-LP2P-V1" {
             return Err("Falha na verificação mútua de autenticidade.".to_string());
         }
@@ -1376,7 +1560,7 @@ impl P2pManager {
         let (out_tx, out_rx) = mpsc::channel::<OutCommand>();
 
         {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.lock_inner()?;
             if g.current_conv_id.is_none() {
                 let conv_id = g
                     .conversations
@@ -1432,23 +1616,14 @@ impl P2pManager {
         });
 
         while !stop.load(Ordering::Relaxed) {
-            match read_encrypted_frame(&mut stream, &rx_key, &mut rx_seq) {
+            match read_encrypted_frame(&mut stream, &rx_key, &mut rx_seq, Some(&stop), true) {
                 Ok((ftype, body)) => {
                     if !self.handle_incoming_frame(&peer_name, ftype, &body)? {
                         break;
                     }
                 }
-                Err(err) => {
-                    // Timeout from 500ms read poll: keep alive unless stopped
-                    if err.contains("TimedOut")
-                        || err.contains("WouldBlock")
-                        || err.contains("timed out")
-                        || err.contains("10060")
-                    {
-                        continue;
-                    }
-                    break;
-                }
+                Err(err) if err == P2P_IDLE_TIMEOUT_ERR => continue,
+                Err(_) => break,
             }
         }
 
@@ -1547,7 +1722,7 @@ impl P2pManager {
         match ftype {
             FRAME_CHAT_MSG => {
                 if let Ok(msg) = serde_json::from_slice::<WireChatPayload>(body) {
-                    let mut g = self.inner.lock().unwrap();
+                    let mut g = self.lock_inner()?;
                     g.messages.push(P2pChatMessage {
                         id: msg.id,
                         sender: peer_name.to_string(),
@@ -1564,7 +1739,7 @@ impl P2pManager {
                 if let Ok(offer) = serde_json::from_slice::<WireNoteOfferPayload>(body) {
                     let total: u64 = offer.attachments.iter().map(|a| a.size_bytes).sum();
                     let done = offer.attachments.is_empty();
-                    let mut g = self.inner.lock().unwrap();
+                    let mut g = self.lock_inner()?;
                     g.transfers.insert(
                         0,
                         P2pTransferItem {
@@ -1594,8 +1769,18 @@ impl P2pManager {
                     if offer.size_bytes > P2P_MAX_INCOMING_BYTES {
                         return Ok(true);
                     }
-                    let mut g = self.inner.lock().unwrap();
-                    let active_ram_bytes: u64 = g.incoming_blobs.values().map(|b| b.size_bytes).sum();
+                    let mut g = self.lock_inner()?;
+                    let active_ram_bytes: u64 = g
+                        .incoming_blobs
+                        .values()
+                        .map(|b| {
+                            if b.completed && !b.source_is_vault {
+                                0
+                            } else {
+                                b.size_bytes
+                            }
+                        })
+                        .sum();
                     if g.incoming_blobs.contains_key(&offer.id)
                         || active_ram_bytes.saturating_add(offer.size_bytes) > P2P_MAX_INCOMING_BYTES
                     {
@@ -1608,6 +1793,8 @@ impl P2pManager {
                             name: offer.name.clone(),
                             mime_type: offer.mime_type.clone(),
                             size_bytes: offer.size_bytes,
+                            source_is_vault: offer.source_is_vault,
+                            completed: false,
                             data: Zeroizing::new(Vec::new()),
                         },
                     );
@@ -1656,8 +1843,9 @@ impl P2pManager {
                         if let Ok(mut g) = self.inner.lock() {
                             let mut note_tid: Option<String> = None;
                             if let Some(blob) = g.incoming_blobs.get_mut(&fid) {
-                                if (blob.data.len() as u64) + (chunk.len() as u64)
-                                    <= blob.size_bytes.min(P2P_MAX_INCOMING_BYTES)
+                                if !blob.completed
+                                    && (blob.data.len() as u64) + (chunk.len() as u64)
+                                        <= blob.size_bytes.min(P2P_MAX_INCOMING_BYTES)
                                 {
                                     blob.data.extend_from_slice(chunk);
                                     note_tid = Some(blob.note_transfer_id.clone());
@@ -1680,14 +1868,38 @@ impl P2pManager {
             }
             FRAME_FILE_END => {
                 if let Ok(end) = serde_json::from_slice::<WireFileEndPayload>(body) {
-                    let mut g = self.inner.lock().unwrap();
-                    let blob_snapshot = g
-                        .incoming_blobs
-                        .get(&end.id)
-                        .map(|b| (b.note_transfer_id.clone(), b.data.clone()));
-                    if let Some((tid, raw_bytes)) = blob_snapshot {
-                        if let Some(ref key) = g.hist_key {
-                            let _ = store_encrypted_blob(&g.hist_dir, key, &end.id, &raw_bytes);
+                    // Snapshot blob metadata & release lock BEFORE disk I/O + encryption
+                    let disk_task = {
+                        let mut g = self.lock_inner()?;
+                        if let Some(blob) = g.incoming_blobs.get_mut(&end.id) {
+                            blob.completed = true;
+                            let tid = blob.note_transfer_id.clone();
+                            let is_vault = blob.source_is_vault;
+                            let bytes = if !is_vault {
+                                Some(blob.data.clone())
+                            } else {
+                                None
+                            };
+                            Some((tid, is_vault, g.hist_dir.clone(), g.hist_key.clone(), bytes))
+                        } else {
+                            None
+                        }
+                    };
+
+                    if let Some((tid, is_vault, hist_dir, hist_key, bytes_opt)) = disk_task {
+                        let mut archived_to_disk = false;
+                        if !is_vault {
+                            if let (Some(ref key), Some(ref raw_bytes)) = (hist_key, bytes_opt) {
+                                archived_to_disk =
+                                    store_encrypted_blob(&hist_dir, key, &end.id, raw_bytes).is_ok();
+                            }
+                        }
+                        let mut g = self.lock_inner()?;
+                        if archived_to_disk {
+                            if let Some(b) = g.incoming_blobs.get_mut(&end.id) {
+                                // Free non-vault attachment from RAM now that encrypted copy is on disk
+                                b.data = Zeroizing::new(Vec::new());
+                            }
                         }
                         let all_done = g
                             .transfers
@@ -1697,7 +1909,7 @@ impl P2pManager {
                                 tr.attachments.iter().all(|a| {
                                     g.incoming_blobs
                                         .get(&a.id)
-                                        .map(|b| b.data.len() as u64 >= b.size_bytes)
+                                        .map(|b| b.completed)
                                         .unwrap_or(false)
                                 })
                             })
@@ -1709,7 +1921,6 @@ impl P2pManager {
                         }
                         persist_active_conversation_locked(&mut g);
                     }
-                    drop(g);
                     self.emit_update();
                 }
             }
@@ -1730,7 +1941,9 @@ impl P2pManager {
             .filter(|n| n.len() >= 6);
         let clear_live = match &same_room {
             Some(n) => {
-                let g = self.inner.lock().unwrap();
+                let Ok(g) = self.inner.lock() else {
+                    return self.snapshot();
+                };
                 normalize_pairing_code(&g.pairing_code) != *n
             }
             None => true,
@@ -1742,7 +1955,9 @@ impl P2pManager {
             .unwrap_or_else(generate_online_room_code);
         let stop = Arc::new(AtomicBool::new(false));
         {
-            let mut g = self.inner.lock().unwrap();
+            let Ok(mut g) = self.inner.lock() else {
+                return self.snapshot();
+            };
             if let Some(n) = device_name.filter(|s| !s.trim().is_empty()) {
                 g.device_name = n.trim().chars().take(32).collect();
             }
@@ -1782,13 +1997,13 @@ impl P2pManager {
             return Err("Informe o código da sala (ex: LP-ABCD-EFGH).".to_string());
         }
         let same_room = {
-            let g = self.inner.lock().unwrap();
+            let g = self.lock_inner()?;
             normalize_pairing_code(&g.pairing_code) == norm
         };
         self.stop_session(!same_room);
         let stop = Arc::new(AtomicBool::new(false));
         {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.lock_inner()?;
             if let Some(n) = device_name.filter(|s| !s.trim().is_empty()) {
                 g.device_name = n.trim().chars().take(32).collect();
             }
@@ -1828,7 +2043,7 @@ impl P2pManager {
         let my_pub = PublicKey::from(&my_secret).to_bytes();
         let my_salt = random_bytes::<16>();
         let my_name = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.lock_inner()?;
             let name = g.device_name.clone();
             g.webrtc_session = Some(WebrtcCryptoSession {
                 i_am_host,
@@ -1871,7 +2086,7 @@ impl P2pManager {
         }
 
         let action = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.lock_inner()?;
             let sess = g
                 .webrtc_session
                 .as_mut()
@@ -1977,9 +2192,10 @@ impl P2pManager {
 
         match action {
             Action::EmitTx(pkt) => {
-                let g = self.inner.lock().unwrap();
-                if let Some(app) = &g.app_handle {
-                    let _ = app.emit("p2p-webrtc-tx", pkt);
+                if let Ok(g) = self.inner.lock() {
+                    if let Some(app) = &g.app_handle {
+                        let _ = app.emit("p2p-webrtc-tx", pkt);
+                    }
                 }
             }
             Action::ConnectedAndEmit {
@@ -2031,8 +2247,7 @@ impl P2pManager {
                 body,
             } => {
                 if !self.handle_incoming_frame(&peer_name, ftype, &body)? {
-                    {
-                        let g = self.inner.lock().unwrap();
+                    if let Ok(g) = self.inner.lock() {
                         if let Some(ref app) = g.app_handle {
                             let _ = app.emit("p2p-clean-bye", ());
                         }
@@ -2045,8 +2260,7 @@ impl P2pManager {
     }
 
     pub fn mark_reconnecting(self: &Arc<Self>) -> P2pSnapshot {
-        {
-            let mut g = self.inner.lock().unwrap();
+        if let Ok(mut g) = self.inner.lock() {
             persist_active_conversation_locked(&mut g);
             if let Some(stop) = g.session_stop.take() {
                 stop.store(true, Ordering::Relaxed);
@@ -2062,8 +2276,7 @@ impl P2pManager {
     }
 
     pub fn webrtc_drop_fallback(self: &Arc<Self>, was_host: bool, err: String) {
-        {
-            let mut g = self.inner.lock().unwrap();
+        if let Ok(mut g) = self.inner.lock() {
             persist_active_conversation_locked(&mut g);
             if let Some(stop) = g.session_stop.take() {
                 stop.store(true, Ordering::Relaxed);
@@ -2093,8 +2306,7 @@ impl P2pManager {
     }
 
     pub fn dismiss_reconnect_prompt(self: &Arc<Self>) -> P2pSnapshot {
-        {
-            let mut g = self.inner.lock().unwrap();
+        if let Ok(mut g) = self.inner.lock() {
             g.reconnect_prompt_room = None;
             g.error = None;
         }
@@ -2103,8 +2315,7 @@ impl P2pManager {
     }
 
     pub fn delete_conversation(self: &Arc<Self>, conv_id: String) -> P2pSnapshot {
-        {
-            let mut g = self.inner.lock().unwrap();
+        if let Ok(mut g) = self.inner.lock() {
             if let Some(pos) = g.conversations.iter().position(|c| c.id == conv_id) {
                 let removed = g.conversations.remove(pos);
                 for tr in &removed.transfers {
@@ -2128,9 +2339,8 @@ impl P2pManager {
     }
 
     pub fn wipe_all_history(self: &Arc<Self>) {
-        {
-            let mut g = self.inner.lock().unwrap();
-            let drained: Vec<SavedP2pConversation> = g.conversations.drain(..).collect();
+        if let Ok(mut g) = self.inner.lock() {
+            let drained: Vec<SavedP2pConversation> = std::mem::take(&mut g.conversations);
             for conv in drained {
                 for tr in &conv.transfers {
                     for att in &tr.attachments {
@@ -2160,8 +2370,7 @@ impl P2pManager {
 
     pub fn webrtc_channel_closed(self: &Arc<Self>) {
         let mut changed = false;
-        {
-            let mut g = self.inner.lock().unwrap();
+        if let Ok(mut g) = self.inner.lock() {
             persist_active_conversation_locked(&mut g);
             if g.mode == "online" {
                 let was_host = g
@@ -2192,8 +2401,7 @@ impl P2pManager {
     }
 
     pub fn webrtc_set_error(self: &Arc<Self>, err: String) {
-        {
-            let mut g = self.inner.lock().unwrap();
+        if let Ok(mut g) = self.inner.lock() {
             persist_active_conversation_locked(&mut g);
             let was_host = g
                 .webrtc_session
@@ -2302,29 +2510,25 @@ impl P2pManager {
         self.emit_update();
     }
 
-    fn archive_out_attachment(&self, spec: &OutAttachmentSpec) {
-        let (hist_dir, hist_key) = {
-            let g = self.inner.lock().unwrap();
-            (g.hist_dir.clone(), g.hist_key.clone())
+    fn archive_out_attachment(&self, spec: &OutAttachmentSpec, source_is_vault: bool) {
+        // Vault secrets must never be persisted to P2P disk history outside the Argon2id Vault
+        if source_is_vault {
+            return;
+        }
+        let Ok((hist_dir, hist_key)) = self
+            .inner
+            .lock()
+            .map(|g| (g.hist_dir.clone(), g.hist_key.clone()))
+        else {
+            return;
         };
         let Some(ref key) = hist_key else {
             return;
         };
-        match &spec.source {
-            OutAttachmentSource::PublicFile(path) => {
-                if let Ok(bytes) = fs::read(path) {
-                    let _ = store_encrypted_blob(&hist_dir, key, &spec.id, &bytes);
-                }
-            }
-            OutAttachmentSource::VaultBlob { file_id } => {
-                if spec.size_bytes == 0 {
-                    let _ = store_encrypted_blob(&hist_dir, key, &spec.id, &[]);
-                } else if let Ok((_, _, pt)) = self
-                    .vault
-                    .read_blob_range(file_id, 0, spec.size_bytes - 1)
-                {
-                    let _ = store_encrypted_blob(&hist_dir, key, &spec.id, &pt);
-                }
+        if let OutAttachmentSource::PublicFile(path) = &spec.source {
+            if let Ok(raw) = fs::read(path) {
+                let bytes = Zeroizing::new(raw);
+                let _ = store_encrypted_blob(&hist_dir, key, &spec.id, &bytes);
             }
         }
     }
@@ -2348,7 +2552,7 @@ impl P2pManager {
         let id = Uuid::new_v4().to_string();
         let ts = Utc::now().to_rfc3339();
         let tx = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.lock_inner()?;
             if g.status != "connected" {
                 return Err("Nenhum peer conectado.".to_string());
             }
@@ -2376,6 +2580,9 @@ impl P2pManager {
     }
 
     pub fn send_note(&self, note: StickyNote, from_vault: bool) -> Result<P2pSnapshot, String> {
+        if from_vault && !self.vault.status()?.unlocked {
+            return Err("Cofre bloqueado.".to_string());
+        }
         let transfer_id = Uuid::new_v4().to_string();
         let mut specs: Vec<OutAttachmentSpec> = Vec::new();
         for att in &note.attachments {
@@ -2418,7 +2625,7 @@ impl P2pManager {
             .collect();
 
         let tx = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.lock_inner()?;
             if g.status != "connected" {
                 return Err("Nenhum peer conectado.".to_string());
             }
@@ -2450,7 +2657,7 @@ impl P2pManager {
         };
 
         for spec in &specs {
-            self.archive_out_attachment(spec);
+            self.archive_out_attachment(spec, from_vault);
         }
 
         if let Some(tx) = tx {
@@ -2472,7 +2679,7 @@ impl P2pManager {
 
     pub fn send_local_files(&self, paths: Vec<String>) -> Result<P2pSnapshot, String> {
         let tx = {
-            let g = self.inner.lock().unwrap();
+            let g = self.lock_inner()?;
             if g.status != "connected" {
                 return Err("Nenhum peer conectado.".to_string());
             }
@@ -2511,7 +2718,7 @@ impl P2pManager {
                 source: OutAttachmentSource::PublicFile(p),
             };
             {
-                let mut g = self.inner.lock().unwrap();
+                let mut g = self.lock_inner()?;
                 g.transfers.insert(
                     0,
                     P2pTransferItem {
@@ -2539,7 +2746,7 @@ impl P2pManager {
                 );
                 persist_active_conversation_locked(&mut g);
             }
-            self.archive_out_attachment(&spec);
+            self.archive_out_attachment(&spec, false);
             tx.send(OutCommand::StandaloneFile {
                 transfer_id: id,
                 att: spec,
@@ -2566,7 +2773,7 @@ impl P2pManager {
             source: OutAttachmentSource::VaultBlob { file_id: vf.id },
         };
         let tx = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.lock_inner()?;
             if g.status != "connected" {
                 return Err("Nenhum peer conectado.".to_string());
             }
@@ -2598,7 +2805,7 @@ impl P2pManager {
             persist_active_conversation_locked(&mut g);
             g.out_tx.clone()
         };
-        self.archive_out_attachment(&spec);
+        self.archive_out_attachment(&spec, true);
         if let Some(tx) = tx {
             tx.send(OutCommand::StandaloneFile {
                 transfer_id: id,
@@ -2611,11 +2818,8 @@ impl P2pManager {
         Ok(self.snapshot())
     }
 
-    fn take_transfer_payload(
-        &self,
-        transfer_id: &str,
-    ) -> Result<(P2pTransferItem, Vec<(String, String, Zeroizing<Vec<u8>>)>), String> {
-        let g = self.inner.lock().unwrap();
+    fn take_transfer_payload(&self, transfer_id: &str) -> Result<TransferPayload, String> {
+        let g = self.lock_inner()?;
         let tr = g
             .transfers
             .iter()
@@ -2625,11 +2829,17 @@ impl P2pManager {
             .ok_or_else(|| "Transferência ainda não foi concluída.".to_string())?;
         let mut blobs = Vec::with_capacity(tr.attachments.len());
         for att in &tr.attachments {
-            if let Some(b) = g.incoming_blobs.get(&att.id) {
+            if let Some(b) = g
+                .incoming_blobs
+                .get(&att.id)
+                .filter(|b| !b.data.is_empty() || b.size_bytes == 0)
+            {
                 blobs.push((b.name.clone(), b.mime_type.clone(), b.data.clone()));
-            } else if let Some(ref key) = g.hist_key {
-                if let Ok(bytes) = read_encrypted_blob(&g.hist_dir, key, &att.id) {
-                    blobs.push((att.name.clone(), att.mime_type.clone(), bytes));
+            } else if !tr.source_is_vault {
+                if let Some(ref key) = g.hist_key {
+                    if let Ok(bytes) = read_encrypted_blob(&g.hist_dir, key, &att.id) {
+                        blobs.push((att.name.clone(), att.mime_type.clone(), bytes));
+                    }
                 }
             }
         }
@@ -2665,7 +2875,7 @@ impl P2pManager {
             blobs,
         )?;
         {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.lock_inner()?;
             Self::mark_transfer_saved_locked(&mut g, transfer_id, "public");
             for att in &tr.attachments {
                 g.incoming_blobs.remove(&att.id);
@@ -2690,7 +2900,7 @@ impl P2pManager {
             blobs,
         )?;
         {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.lock_inner()?;
             Self::mark_transfer_saved_locked(&mut g, transfer_id, "vault");
             for att in &tr.attachments {
                 g.incoming_blobs.remove(&att.id);
@@ -2705,20 +2915,28 @@ impl P2pManager {
         transfer_id: &str,
         dest_dir: &str,
     ) -> Result<String, String> {
+        let dir_path = PathBuf::from(dest_dir);
+        if !dir_path.is_dir() {
+            return Err("Pasta de destino inválida.".to_string());
+        }
         let (_tr, blobs) = self.take_transfer_payload(transfer_id)?;
         if blobs.is_empty() {
             return Err("Nenhum arquivo anexo para exportar.".to_string());
         }
-        let dir_path = PathBuf::from(dest_dir);
         let mut last_path = String::new();
         for (name, _mime, bytes) in blobs {
             let out_path = dir_path.join(sanitize_filename(&name));
+            if let Ok(meta) = fs::symlink_metadata(&out_path) {
+                if meta.file_type().is_symlink() {
+                    return Err("Destino de exportação recusado (link simbólico).".to_string());
+                }
+            }
             fs::write(&out_path, bytes.as_slice())
                 .map_err(|e| format!("Falha ao exportar arquivo recebido: {e}"))?;
             last_path = out_path.to_string_lossy().to_string();
         }
         {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.lock_inner()?;
             Self::mark_transfer_saved_locked(&mut g, transfer_id, "exported");
         }
         self.emit_update();
@@ -2739,8 +2957,8 @@ mod tests {
         let guest_vm = Arc::new(VaultManager::new(guest_dir.clone()).unwrap());
         guest_vm.setup_vault("guest-secret-pass").unwrap();
 
-        let host_p2p = P2pManager::new(host_vm.clone());
-        let guest_p2p = P2pManager::new(guest_vm.clone());
+        let host_p2p = P2pManager::new(host_vm.clone()).unwrap();
+        let guest_p2p = P2pManager::new(guest_vm.clone()).unwrap();
 
         let snap_host = host_p2p.start_host(Some("Alice".to_string()), Some(0)).unwrap();
         let port = snap_host.port;
@@ -2750,18 +2968,25 @@ mod tests {
         guest_p2p
             .connect_to_peer("127.0.0.1".to_string(), port, "ZZZZZZ".to_string(), Some("Bob".to_string()))
             .unwrap();
-        std::thread::sleep(Duration::from_millis(350));
+        for _ in 0..80 {
+            if guest_p2p.snapshot().status == "idle" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
         assert_ne!(guest_p2p.snapshot().status, "connected");
+        // Allow host loop to rotate/finish rejecting wrong PIN cleanly
+        std::thread::sleep(Duration::from_millis(200));
 
         // Correct PIN must connect with identical 6-digit SAS verification code
         guest_p2p
             .connect_to_peer("127.0.0.1".to_string(), port, pin, Some("Bob".to_string()))
             .unwrap();
-        for _ in 0..30 {
+        for _ in 0..120 {
             if guest_p2p.snapshot().status == "connected" && host_p2p.snapshot().status == "connected" {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(100));
         }
         let sh = host_p2p.snapshot();
         let sg = guest_p2p.snapshot();
@@ -2881,7 +3106,7 @@ mod tests {
     fn p2p_encrypted_history_persist_and_delete() {
         let dir = std::env::temp_dir().join(format!("lp_p2p_hist_{}", Uuid::new_v4()));
         let vm = Arc::new(VaultManager::new(dir.clone()).unwrap());
-        let p2p = P2pManager::new(vm.clone());
+        let p2p = P2pManager::new(vm.clone()).unwrap();
 
         let conv_id = Uuid::new_v4().to_string();
         let att_id = Uuid::new_v4().to_string();
@@ -2939,7 +3164,7 @@ mod tests {
         assert!(!blob_raw.windows(blob_bytes.len()).any(|w| w == blob_bytes.as_slice()));
 
         // Fresh manager instance reloads encrypted history & exports encrypted blob cleanly
-        let p2p_reloaded = P2pManager::new(vm.clone());
+        let p2p_reloaded = P2pManager::new(vm.clone()).unwrap();
         let snap = p2p_reloaded.snapshot();
         assert_eq!(snap.conversations.len(), 1);
         assert_eq!(snap.conversations[0].messages[0].text, secret_text);
@@ -2951,7 +3176,47 @@ mod tests {
             .unwrap();
         assert_eq!(fs::read(&exported_file).unwrap(), blob_bytes);
 
-        // Deleting conversation shreds its encrypted blobs & updates history
+        // Vault items transferred over P2P must NEVER persist plaintext/attachments into disk history
+        let vault_conv_id = Uuid::new_v4().to_string();
+        {
+            let mut g = p2p_reloaded.inner.lock().unwrap();
+            g.current_conv_id = Some(vault_conv_id.clone());
+            g.peer_name = Some("VaultPeer".to_string());
+            g.pairing_code = "LP-VAULT-1234-5678".to_string();
+            g.transfers.push(P2pTransferItem {
+                id: Uuid::new_v4().to_string(),
+                direction: "out".to_string(),
+                kind: "note".to_string(),
+                title: "TOP_SECRET_VAULT_TITLE".to_string(),
+                note_content: "TOP_SECRET_VAULT_BODY".to_string(),
+                color: "emerald".to_string(),
+                is_checklist: false,
+                checklist: vec![],
+                attachments: vec![P2pAttachmentInfo {
+                    id: Uuid::new_v4().to_string(),
+                    name: "vault_secret.pdf".to_string(),
+                    mime_type: "application/pdf".to_string(),
+                    kind: "document".to_string(),
+                    size_bytes: 123,
+                }],
+                size_bytes: 123,
+                bytes_transferred: 123,
+                done: true,
+                source_is_vault: true,
+                saved_to: None,
+            });
+            persist_active_conversation_locked(&mut g);
+        }
+        let reloaded_vault_hist = P2pManager::new(vm.clone()).unwrap();
+        let vconv = &reloaded_vault_hist.snapshot().conversations[0];
+        assert!(vconv.transfers[0].source_is_vault);
+        assert_ne!(vconv.transfers[0].title, "TOP_SECRET_VAULT_TITLE");
+        assert!(vconv.transfers[0].note_content.is_empty());
+        assert!(vconv.transfers[0].attachments.is_empty());
+        assert_eq!(vconv.transfers[0].saved_to.as_deref(), Some("vault_protected"));
+
+        // Deleting conversations shreds encrypted blobs & updates history
+        p2p_reloaded.delete_conversation(vault_conv_id);
         let after_del = p2p_reloaded.delete_conversation(conv_id);
         assert!(after_del.conversations.is_empty());
         assert!(!blob_enc_path.exists());

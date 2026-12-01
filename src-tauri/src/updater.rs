@@ -1,9 +1,14 @@
+use crate::crypto::{create_new_private_file, ensure_private_dir};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File};
-use std::io::Write;
-use std::path::PathBuf;
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use subtle::ConstantTimeEq;
 
 const GITHUB_REPO: &str = "Gartuja/LockPad";
+const MAX_UPDATE_DOWNLOAD_BYTES: u64 = 200 * 1024 * 1024;
+const MAX_CHECKSUM_FILE_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateCheckResult {
@@ -20,6 +25,8 @@ pub struct UpdateCheckResult {
 struct GithubAsset {
     name: String,
     browser_download_url: String,
+    #[serde(default)]
+    digest: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -56,22 +63,32 @@ fn is_newer(latest: &str, current: &str) -> bool {
 }
 
 fn is_allowed_github_url(url: &str) -> bool {
-    if !url.starts_with("https://") {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+    {
         return false;
     }
-    let host_and_rest = &url["https://".len()..];
-    let host = host_and_rest.split('/').next().unwrap_or("").to_ascii_lowercase();
+    let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return false;
+    };
+    let path_lower = parsed.path().to_ascii_lowercase();
     if host == "github.com" {
-        return host_and_rest
-            .to_ascii_lowercase()
-            .starts_with("github.com/gartuja/lockpad/");
+        return path_lower.starts_with("/gartuja/lockpad/releases");
     }
     if host == "api.github.com" {
-        return host_and_rest
-            .to_ascii_lowercase()
-            .starts_with("api.github.com/repos/gartuja/lockpad/");
+        return path_lower.starts_with("/repos/gartuja/lockpad/");
     }
-    host == "githubusercontent.com" || host.ends_with(".githubusercontent.com")
+    matches!(
+        host.as_str(),
+        "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "github-releases.githubusercontent.com"
+    )
 }
 
 fn is_nsis_installed_windows() -> bool {
@@ -177,11 +194,17 @@ pub fn check_github_update(current_version: &str) -> Result<UpdateCheckResult, S
         let latest = rel.tag_name.trim_start_matches(['v', 'V']).to_string();
         let chosen_asset = pick_platform_asset(&rel.assets);
 
+        let safe_release_url = if is_allowed_github_url(&rel.html_url) {
+            rel.html_url
+        } else {
+            format!("https://github.com/{GITHUB_REPO}/releases")
+        };
+
         return Ok(UpdateCheckResult {
             current_version: current_version.to_string(),
             latest_version: latest.clone(),
             update_available: is_newer(&latest, current_version),
-            release_url: rel.html_url,
+            release_url: safe_release_url,
             download_url: chosen_asset.map(|a| a.browser_download_url.clone()),
             asset_name: chosen_asset.map(|a| a.name.clone()),
             notes: rel.body.unwrap_or_default(),
@@ -223,6 +246,152 @@ pub fn check_github_update(current_version: &str) -> Result<UpdateCheckResult, S
     })
 }
 
+fn parse_sha256_hex(raw: &str) -> Option<[u8; 32]> {
+    let hex_str = raw.trim().strip_prefix("sha256:").unwrap_or(raw.trim());
+    if hex_str.len() != 64 || !hex_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex_str[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+fn find_sha256_in_checksums_text(text: &str, asset_name: &str) -> Option<[u8; 32]> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(hash_tok) = parts.next() else {
+            continue;
+        };
+        let Some(file_tok) = parts.next() else {
+            continue;
+        };
+        let clean_name = file_tok.trim_start_matches('*');
+        if clean_name == asset_name
+            || clean_name.rsplit(['/', '\\']).next() == Some(asset_name)
+        {
+            if let Some(parsed) = parse_sha256_hex(hash_tok) {
+                return Some(parsed);
+            }
+        }
+    }
+    None
+}
+
+fn read_response_capped(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    if !is_allowed_github_url(url) {
+        return Err("URL bloqueada por não pertencer ao repositório oficial.".to_string());
+    }
+    let resp = client
+        .get(url)
+        .send()
+        .map_err(|e| format!("Erro ao baixar atualização: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Download falhou com status {}", resp.status()));
+    }
+    let final_url = resp.url().as_str().to_string();
+    if !is_allowed_github_url(&final_url) {
+        return Err(format!(
+            "Redirecionamento para domínio não confiável bloqueado: {final_url}"
+        ));
+    }
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes {
+            return Err("Arquivo excede o tamanho máximo permitido de atualização.".to_string());
+        }
+    }
+    let mut payload = Vec::new();
+    resp.take(max_bytes + 1)
+        .read_to_end(&mut payload)
+        .map_err(|e| format!("Falha ao ler bytes da atualização: {e}"))?;
+    if payload.len() as u64 > max_bytes {
+        return Err("Arquivo excede o tamanho máximo permitido de atualização.".to_string());
+    }
+    Ok(payload)
+}
+
+fn copy_zip_entry_capped<R: Read>(entry: R, dest: &Path) -> Result<(), String> {
+    let mut out = create_new_private_file(dest)?;
+    let written = std::io::copy(&mut entry.take(MAX_UPDATE_DOWNLOAD_BYTES + 1), &mut out)
+        .map_err(|e| format!("Erro ao extrair arquivo de atualização: {e}"))?;
+    if written > MAX_UPDATE_DOWNLOAD_BYTES {
+        drop(out);
+        let _ = fs::remove_file(dest);
+        return Err("Arquivo extraído excede o limite de tamanho (possível Zip Bomb).".to_string());
+    }
+    out.sync_all()
+        .map_err(|e| format!("Erro ao sincronizar arquivo extraído: {e}"))
+}
+
+#[cfg(target_os = "windows")]
+fn validate_safe_win_path(p: &Path) -> Result<String, String> {
+    let s = p.to_string_lossy().to_string();
+    if s.is_empty()
+        || s.chars()
+            .any(|c| matches!(c, '"' | '%' | '!' | '^' | '&' | '|' | '<' | '>' | '\r' | '\n'))
+    {
+        return Err("Caminho local contém caracteres inseguros para o atualizador.".to_string());
+    }
+    Ok(s)
+}
+
+fn resolve_official_asset_and_sha256(
+    client: &reqwest::blocking::Client,
+    download_url: &str,
+) -> Result<(String, [u8; 32]), String> {
+    let release_api = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
+    let rel: GithubRelease = client
+        .get(&release_api)
+        .send()
+        .map_err(|e| format!("Falha ao consultar release oficial: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("Release oficial indisponível: {e}"))?
+        .json()
+        .map_err(|e| format!("Resposta inválida do GitHub: {e}"))?;
+
+    let asset = rel
+        .assets
+        .iter()
+        .find(|a| a.browser_download_url == download_url)
+        .ok_or_else(|| {
+            "URL de atualização não corresponde a nenhum pacote oficial da release atual."
+                .to_string()
+        })?;
+
+    if let Some(ref dig) = asset.digest {
+        if let Some(parsed) = parse_sha256_hex(dig) {
+            return Ok((asset.name.clone(), parsed));
+        }
+    }
+
+    for sum_asset in &rel.assets {
+        let lower = sum_asset.name.to_ascii_lowercase();
+        if (lower.contains("sha256") || lower.ends_with(".sha256"))
+            && is_allowed_github_url(&sum_asset.browser_download_url)
+        {
+            if let Ok(raw) =
+                read_response_capped(client, &sum_asset.browser_download_url, MAX_CHECKSUM_FILE_BYTES)
+            {
+                let text = String::from_utf8_lossy(&raw);
+                if let Some(parsed) = find_sha256_in_checksums_text(&text, &asset.name) {
+                    return Ok((asset.name.clone(), parsed));
+                }
+            }
+        }
+    }
+
+    Err("A release não possui checksum SHA-256 verificável; atualização bloqueada por segurança.".to_string())
+}
+
 pub fn download_and_install_update(
     current_version: &str,
     download_url: &str,
@@ -240,31 +409,24 @@ pub fn download_and_install_update(
         .build()
         .map_err(|e| format!("Erro ao inicializar download: {e}"))?;
 
-    let mut resp = client
-        .get(download_url)
-        .send()
-        .map_err(|e| format!("Erro ao baixar atualização: {e}"))?;
+    let (official_name, expected_sha256) =
+        resolve_official_asset_and_sha256(&client, download_url)?;
 
-    if !resp.status().is_success() {
-        return Err(format!("Download falhou com status {}", resp.status()));
-    }
-
-    let final_url = resp.url().as_str().to_string();
-    if !is_allowed_github_url(&final_url) {
-        return Err(format!(
-            "Redirecionamento para domínio não confiável bloqueado: {final_url}"
-        ));
-    }
-
-    let mut payload = Vec::new();
-    resp.copy_to(&mut payload)
-        .map_err(|e| format!("Falha ao ler bytes da atualização: {e}"))?;
+    let payload = read_response_capped(&client, download_url, MAX_UPDATE_DOWNLOAD_BYTES)?;
     if payload.len() < 1024 {
         return Err("Arquivo de atualização corrompido ou vazio.".to_string());
     }
 
+    let actual_sha256: [u8; 32] = Sha256::digest(&payload).into();
+    if actual_sha256.ct_eq(&expected_sha256).unwrap_u8() != 1 {
+        return Err(
+            "Falha na verificação SHA-256 da atualização! O arquivo pode ter sido adulterado."
+                .to_string(),
+        );
+    }
+
     let update_dir = std::env::temp_dir().join(format!("lockpad_update_{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&update_dir).map_err(|e| format!("Erro ao criar pasta temp: {e}"))?;
+    ensure_private_dir(&update_dir)?;
 
     #[cfg(target_os = "windows")]
     {
@@ -272,38 +434,38 @@ pub fn download_and_install_update(
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-        let lower_url = download_url.to_lowercase();
-        let is_setup_exe = lower_url.ends_with(".exe") && lower_url.contains("setup");
+        let lower_name = official_name.to_lowercase();
+        let is_setup_exe = lower_name.ends_with(".exe") && lower_name.contains("setup");
 
         if is_setup_exe {
             let setup_path: PathBuf = update_dir.join("LockPad_setup_new.exe");
             fs::write(&setup_path, &payload).map_err(|e| format!("Erro ao gravar instalador: {e}"))?;
 
-            let pid = std::process::id();
+            let pid_str = std::process::id().to_string();
+            let setup_str = validate_safe_win_path(&setup_path)?;
+            let target_str = validate_safe_win_path(&current_exe)?;
+            let dir_str = validate_safe_win_path(&update_dir)?;
             let bat_path = update_dir.join("apply_setup.cmd");
-            let setup_str = setup_path.to_string_lossy();
-            let target_str = current_exe.to_string_lossy();
-            let dir_str = update_dir.to_string_lossy();
+            let bat_str = validate_safe_win_path(&bat_path)?;
 
-            let script = format!(
-                "@echo off\r\n\
+            // Static batch script using positional args only (%~1..%~4)
+            let script = "@echo off\r\n\
                  chcp 65001 >NUL\r\n\
                  :waitloop\r\n\
-                 tasklist /FI \"PID eq {pid}\" 2>NUL | find /I \"{pid}\" >NUL\r\n\
+                 tasklist /FI \"PID eq %~1\" 2>NUL | find /I \"%~1\" >NUL\r\n\
                  if not errorlevel 1 (\r\n\
                    timeout /t 1 /nobreak >NUL\r\n\
                    goto waitloop\r\n\
                  )\r\n\
-                 icacls \"{target_str}\" /remove:d *S-1-1-0 >NUL 2>&1\r\n\
-                 call \"{setup_str}\" /S\r\n\
-                 start \"\" \"{target_str}\"\r\n\
-                 rmdir /S /Q \"{dir_str}\" 2>NUL\r\n"
-            );
+                 icacls \"%~2\" /remove:d *S-1-1-0 >NUL 2>&1\r\n\
+                 call \"%~3\" /S\r\n\
+                 start \"\" \"%~2\"\r\n\
+                 rmdir /S /Q \"%~4\" 2>NUL\r\n";
             fs::write(&bat_path, script.as_bytes())
                 .map_err(|e| format!("Erro ao criar script de atualização: {e}"))?;
 
             std::process::Command::new("cmd.exe")
-                .args(["/C", &bat_path.to_string_lossy()])
+                .args(["/C", &bat_str, &pid_str, &target_str, &setup_str, &dir_str])
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn()
                 .map_err(|e| format!("Falha ao iniciar instalador de atualização: {e}"))?;
@@ -312,13 +474,13 @@ pub fn download_and_install_update(
             let staged_dll: PathBuf = update_dir.join("WebView2Loader_new.dll");
             let mut has_dll = false;
 
-            if lower_url.ends_with(".zip") {
+            if lower_name.ends_with(".zip") {
                 let cursor = std::io::Cursor::new(&payload);
                 let mut archive =
                     zip::ZipArchive::new(cursor).map_err(|e| format!("ZIP inválido: {e}"))?;
                 let mut found = false;
                 for i in 0..archive.len() {
-                    let mut entry = archive
+                    let entry = archive
                         .by_index(i)
                         .map_err(|e| format!("Erro ao ler item do ZIP: {e}"))?;
                     let name = entry.name().to_lowercase();
@@ -327,78 +489,77 @@ pub fn download_and_install_update(
                         && !name.contains('/')
                         && !name.contains('\\')
                     {
-                        let mut out = File::create(&staged_exe)
-                            .map_err(|e| format!("Erro ao gravar exe: {e}"))?;
-                        std::io::copy(&mut entry, &mut out)
-                            .map_err(|e| format!("Erro ao extrair exe: {e}"))?;
+                        copy_zip_entry_capped(entry, &staged_exe)?;
                         found = true;
                     } else if name == "webview2loader.dll" {
-                        let mut out = File::create(&staged_dll)
-                            .map_err(|e| format!("Erro ao gravar DLL: {e}"))?;
-                        std::io::copy(&mut entry, &mut out)
-                            .map_err(|e| format!("Erro ao extrair DLL: {e}"))?;
+                        copy_zip_entry_capped(entry, &staged_dll)?;
                         has_dll = true;
                     }
                 }
                 if !found {
                     return Err("Nenhum executável encontrado dentro do pacote ZIP.".to_string());
                 }
-            } else if lower_url.ends_with(".exe") {
+            } else if lower_name.ends_with(".exe") {
                 fs::write(&staged_exe, &payload).map_err(|e| format!("Erro ao gravar exe: {e}"))?;
             } else {
                 return Err("Formato de pacote de atualização não suportado.".to_string());
             }
 
-            let pid = std::process::id();
-            let bat_path = update_dir.join("apply_update.cmd");
-            let target_str = current_exe.to_string_lossy();
+            let pid_str = std::process::id().to_string();
+            let target_str = validate_safe_win_path(&current_exe)?;
             let target_dll = current_exe
                 .parent()
                 .map(|p| p.join("WebView2Loader.dll"))
                 .unwrap_or_else(|| PathBuf::from("WebView2Loader.dll"));
-            let target_dll_str = target_dll.to_string_lossy();
-            let staged_str = staged_exe.to_string_lossy();
-            let staged_dll_str = staged_dll.to_string_lossy();
-            let dir_str = update_dir.to_string_lossy();
-            let dll_move = if has_dll {
-                format!("move /Y \"{staged_dll_str}\" \"{target_dll_str}\" >NUL 2>&1\r\n")
+            let target_dll_str = validate_safe_win_path(&target_dll)?;
+            let staged_str = validate_safe_win_path(&staged_exe)?;
+            let staged_dll_str = if has_dll {
+                validate_safe_win_path(&staged_dll)?
             } else {
                 String::new()
             };
+            let dir_str = validate_safe_win_path(&update_dir)?;
+            let bat_path = update_dir.join("apply_update.cmd");
+            let bat_str = validate_safe_win_path(&bat_path)?;
 
-            // Retry loop ensures WebView2 subprocesses release file lock before deleting/replacing.
-            let script = format!(
-                "@echo off\r\n\
+            // Retry loop ensures WebView2 subprocesses release file lock before replacing; positional args only.
+            let script = "@echo off\r\n\
                  chcp 65001 >NUL\r\n\
                  :waitloop\r\n\
-                 tasklist /FI \"PID eq {pid}\" 2>NUL | find /I \"{pid}\" >NUL\r\n\
+                 tasklist /FI \"PID eq %~1\" 2>NUL | find /I \"%~1\" >NUL\r\n\
                  if not errorlevel 1 (\r\n\
                    timeout /t 1 /nobreak >NUL\r\n\
                    goto waitloop\r\n\
                  )\r\n\
-                 icacls \"{target_str}\" /remove:d *S-1-1-0 >NUL 2>&1\r\n\
+                 icacls \"%~2\" /remove:d *S-1-1-0 >NUL 2>&1\r\n\
                  set tries=0\r\n\
                  :replaceloop\r\n\
                  set /a tries+=1\r\n\
-                 del /F /Q \"{target_str}\" >NUL 2>&1\r\n\
-                 move /Y \"{staged_str}\" \"{target_str}\" >NUL 2>&1\r\n\
+                 del /F /Q \"%~2\" >NUL 2>&1\r\n\
+                 move /Y \"%~3\" \"%~2\" >NUL 2>&1\r\n\
                  if errorlevel 1 (\r\n\
                    if %tries% LSS 15 (\r\n\
                      timeout /t 1 /nobreak >NUL\r\n\
                      goto replaceloop\r\n\
                    )\r\n\
                  )\r\n\
-                 {dll_move}\
-                 start \"\" \"{target_str}\"\r\n\
-                 rmdir /S /Q \"{dir_str}\" 2>NUL\r\n"
-            );
-            let mut f = File::create(&bat_path)
+                 if not \"%~5\"==\"\" move /Y \"%~5\" \"%~6\" >NUL 2>&1\r\n\
+                 start \"\" \"%~2\"\r\n\
+                 rmdir /S /Q \"%~4\" 2>NUL\r\n";
+            fs::write(&bat_path, script.as_bytes())
                 .map_err(|e| format!("Erro ao criar script de atualização: {e}"))?;
-            f.write_all(script.as_bytes())
-                .map_err(|e| format!("Erro ao gravar script: {e}"))?;
 
             std::process::Command::new("cmd.exe")
-                .args(["/C", &bat_path.to_string_lossy()])
+                .args([
+                    "/C",
+                    &bat_str,
+                    &pid_str,
+                    &target_str,
+                    &staged_str,
+                    &dir_str,
+                    &staged_dll_str,
+                    &target_dll_str,
+                ])
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn()
                 .map_err(|e| format!("Falha ao iniciar processo de atualização: {e}"))?;
@@ -409,27 +570,27 @@ pub fn download_and_install_update(
     {
         use std::os::unix::fs::PermissionsExt;
 
-        let lower_url = download_url.to_lowercase();
-        let pid = std::process::id();
+        let lower_name = official_name.to_lowercase();
+        let pid_str = std::process::id().to_string();
 
-        if lower_url.ends_with(".deb") {
+        if lower_name.ends_with(".deb") {
             let deb_path = update_dir.join("lockpad_new.deb");
             fs::write(&deb_path, &payload).map_err(|e| format!("Erro ao gravar .deb: {e}"))?;
             let sh_path = update_dir.join("apply_deb.sh");
-            let deb_str = deb_path.to_string_lossy();
-            let dir_str = update_dir.to_string_lossy();
-            let script = format!(
-                "#!/bin/sh\n\
-                 while kill -0 {pid} 2>/dev/null; do sleep 0.3; done\n\
-                 pkexec dpkg -i '{deb_str}' && nohup lockpad >/dev/null 2>&1 &\n\
-                 rm -rf '{dir_str}'\n"
-            );
+            // Positional args prevent shell injection even with quotes/metacharacters in paths
+            let script = "#!/bin/sh\n\
+                 while kill -0 \"$1\" 2>/dev/null; do sleep 0.3; done\n\
+                 pkexec dpkg -i -- \"$2\" && nohup lockpad >/dev/null 2>&1 &\n\
+                 rm -rf -- \"$3\"\n";
             fs::write(&sh_path, script.as_bytes())
                 .map_err(|e| format!("Erro ao criar script .deb: {e}"))?;
-            fs::set_permissions(&sh_path, fs::Permissions::from_mode(0o755))
+            fs::set_permissions(&sh_path, fs::Permissions::from_mode(0o700))
                 .map_err(|e| format!("Erro ao dar permissão ao script: {e}"))?;
             std::process::Command::new("sh")
                 .arg(&sh_path)
+                .arg(&pid_str)
+                .arg(&deb_path)
+                .arg(&update_dir)
                 .spawn()
                 .map_err(|e| format!("Falha ao iniciar atualização .deb: {e}"))?;
         } else {
@@ -438,23 +599,20 @@ pub fn download_and_install_update(
                 .unwrap_or(current_exe);
             let staged_bin = update_dir.join("lockpad_new");
 
-            if lower_url.ends_with(".zip") {
+            if lower_name.ends_with(".zip") {
                 let cursor = std::io::Cursor::new(&payload);
                 let mut archive =
                     zip::ZipArchive::new(cursor).map_err(|e| format!("ZIP inválido: {e}"))?;
                 let mut found = false;
                 for i in 0..archive.len() {
-                    let mut entry = archive
+                    let entry = archive
                         .by_index(i)
                         .map_err(|e| format!("Erro ao ler item do ZIP: {e}"))?;
                     let name = entry.name().to_lowercase();
                     if (name.ends_with("lockpad") || name.ends_with(".appimage"))
                         && !name.contains('/')
                     {
-                        let mut out = File::create(&staged_bin)
-                            .map_err(|e| format!("Erro ao gravar binário: {e}"))?;
-                        std::io::copy(&mut entry, &mut out)
-                            .map_err(|e| format!("Erro ao extrair binário: {e}"))?;
+                        copy_zip_entry_capped(entry, &staged_bin)?;
                         found = true;
                         break;
                     }
@@ -471,32 +629,30 @@ pub fn download_and_install_update(
                 .map_err(|e| format!("Erro ao aplicar permissão executável: {e}"))?;
 
             let sh_path = update_dir.join("apply_update.sh");
-            let target_str = target_bin.to_string_lossy();
-            let staged_str = staged_bin.to_string_lossy();
-            let dir_str = update_dir.to_string_lossy();
-
-            let script = format!(
-                "#!/bin/sh\n\
-                 while kill -0 {pid} 2>/dev/null; do sleep 0.3; done\n\
-                 rm -f '{target_str}'\n\
-                 mv -f '{staged_str}' '{target_str}'\n\
-                 chmod +x '{target_str}'\n\
-                 nohup '{target_str}' >/dev/null 2>&1 &\n\
-                 rm -rf '{dir_str}'\n"
-            );
+            let script = "#!/bin/sh\n\
+                 while kill -0 \"$1\" 2>/dev/null; do sleep 0.3; done\n\
+                 rm -f -- \"$2\"\n\
+                 mv -f -- \"$3\" \"$2\"\n\
+                 chmod +x -- \"$2\"\n\
+                 nohup \"$2\" >/dev/null 2>&1 &\n\
+                 rm -rf -- \"$4\"\n";
             fs::write(&sh_path, script.as_bytes())
                 .map_err(|e| format!("Erro ao criar script de atualização: {e}"))?;
-            fs::set_permissions(&sh_path, fs::Permissions::from_mode(0o755))
+            fs::set_permissions(&sh_path, fs::Permissions::from_mode(0o700))
                 .map_err(|e| format!("Erro ao dar permissão ao script: {e}"))?;
 
             std::process::Command::new("sh")
                 .arg(&sh_path)
+                .arg(&pid_str)
+                .arg(&target_bin)
+                .arg(&staged_bin)
+                .arg(&update_dir)
                 .spawn()
                 .map_err(|e| format!("Falha ao iniciar processo de atualização: {e}"))?;
         }
     }
 
-    Ok("Atualização baixada. Removendo versão antiga e reiniciando LockPad...".to_string())
+    Ok("Atualização baixada e verificada via SHA-256. Reiniciando LockPad...".to_string())
 }
 
 #[cfg(test)]
@@ -520,10 +676,18 @@ mod tests {
             "https://release-assets.githubusercontent.com/github-production-release-asset/123"
         ));
         assert!(!is_allowed_github_url("https://evil.com/LockPad.exe"));
+        assert!(!is_allowed_github_url("https://evil.com?.githubusercontent.com/a.exe"));
+        assert!(!is_allowed_github_url("https://evil.com#@a.githubusercontent.com/a.exe"));
+        assert!(!is_allowed_github_url("https://user@raw.githubusercontent.com/a/b"));
+        assert!(!is_allowed_github_url("https://raw.githubusercontent.com/Evil/Repo/main/a.exe"));
         assert!(!is_allowed_github_url("http://github.com/Gartuja/LockPad/releases"));
         assert!(!is_allowed_github_url(
             "https://github.com/OtherUser/OtherRepo/releases/download/v1/a.exe"
         ));
+
+        let sums = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  LockPad-v2.2.5-win64.zip\n";
+        assert!(find_sha256_in_checksums_text(sums, "LockPad-v2.2.5-win64.zip").is_some());
+        assert!(find_sha256_in_checksums_text(sums, "other.zip").is_none());
     }
 
     #[test]

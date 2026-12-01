@@ -84,6 +84,8 @@ jobs:
           find src-tauri/target/release/bundle/deb -name "*.deb" -exec cp {} out_assets/ \;
           find src-tauri/target/release/bundle/appimage -name "*.AppImage" -exec cp {} out_assets/ \;
 
+          (cd out_assets && sha256sum * > SHA256SUMS-linux.txt)
+
           ls -lh out_assets/
 
           if ! gh release view "$TAG" >/dev/null 2>&1; then

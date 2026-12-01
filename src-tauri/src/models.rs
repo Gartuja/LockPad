@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Zeroize)]
 pub struct ChecklistItem {
     pub id: String,
     pub text: String,
@@ -15,7 +16,7 @@ pub struct ChecklistItem {
     pub underline: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Zeroize)]
 pub struct NoteAttachment {
     pub id: String,
     pub name: String,
@@ -25,7 +26,7 @@ pub struct NoteAttachment {
     pub stored_name: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Zeroize)]
 pub struct StickyNote {
     pub id: String,
     pub title: String,
@@ -119,7 +120,7 @@ pub struct VaultMeta {
     pub argon2_p_cost: Option<u32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Zeroize)]
 pub struct VaultFolder {
     pub id: String,
     pub parent_id: Option<String>,
@@ -127,7 +128,7 @@ pub struct VaultFolder {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Zeroize)]
 pub struct VaultFile {
     pub id: String,
     pub folder_id: Option<String>,
@@ -141,7 +142,7 @@ pub struct VaultFile {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, Zeroize, ZeroizeOnDrop)]
 pub struct VaultManifest {
     pub notes: Vec<StickyNote>,
     pub folders: Vec<VaultFolder>,
