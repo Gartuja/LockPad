@@ -91,8 +91,7 @@ O LockPad foi construído em **Rust nativo**com foco em resistência contra aces
 ## Benefícios
 
 - **Zero Nuvem, Zero Rastreamento:** Seus segredos nunca saem do seu computador, exceto quando você compartilha diretamente ponto a ponto com alguém de sua confiança.
-- **Discrição Total no Dia a Dia:** Para quem olha de fora, é apenas um aplicativo elegante de post-its na área de trabalho — só quem conhece a senha ou frase mestre acessa o cofre oculto.
-- **Pronto para Uso em Qualquer PC:** Leve na pasta como versão portátil protegida ou instale no sistema com menu de bandeja discreto.
+- **Discrição Total:** Para quem olha de fora, é apenas um aplicativo de post-its na área de trabalho — só quem conhece a senha ou frase mestre acessa o cofre.
 - **Compartilhamento Direto sem Intermediários:** Envie fotos, vídeos, áudios, documentos ou notas inteiras criptografadas para o cofre de outro computador em segundos.
 
 
