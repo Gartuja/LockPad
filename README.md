@@ -86,13 +86,6 @@ O LockPad foi construído em **Rust nativo** (sem `println!` em produção e com
 | **Anti-Captura & Travas Locais** | `SetWindowDisplayAffinity` (`WDA_EXCLUDEFROMCAPTURE`) na janela principal e em **todas** as pop-outs do cofre, `Hidden + System`, lock `.lockpad.guard` e ACL NTFS `(DE)` | Oculta todas as janelas secretas de capturas padrão do Windows e protege a pasta/executável contra exclusões acidentais enquanto o cofre existir. |
 | **Proteção da Interface & Rotas** | **CSP** restritiva (`script-src 'self'; object-src 'none'`), Sanitização HTML AST, cabeçalhos HTTP sanitizados, bloqueio de symlinks e anti-path-traversal | Bloqueia XSS, acesso cross-origin às mídias internas (`vault://` / `pubmedia://`), falhas por MIME malicioso e fuga de diretórios (`../`). |
 
-### Boas Práticas & Modelo de Ameaça (Transparência)
-
-- **Força da Senha Mestra:** O LockPad exige no mínimo **8 caracteres** ao criar ou alterar a senha do cofre, mas recomenda-se fortemente usar uma frase longa e única, pois senhas fracas continuam sujeitas a ataques offline se o `vault.meta` for copiado.
-- **Metadados de Sinalização WebRTC (Modo Internet):** Embora mensagens, notas e arquivos trafeguem diretamente ponto a ponto com E2EE, a sinalização inicial pela internet utiliza o relay público `ntfy.sh` (payloads cifrados via Argon2id + AEAD com janela de `10 min`) e servidores STUN públicos para descoberta de NAT/IP. Para anonimato de rede completo, use a aba **Rede Local / VPN** sobre uma VPN de confiança.
-- **Confirmação Visual SAS:** Sempre compare o código **SAS de 6 dígitos** (`Código E2EE`) exibido nos dois computadores antes de transferir dados altamente sensíveis pela internet ou rede pública.
-- **Limites do Sistema Operacional (SSDs & Mesmo Contexto de Usuário):** Travas NTFS, permissões `0600` no Linux e anti-captura no Windows protegem contra usuários comuns e vazamentos acidentais, mas não impedem ataques caso um malware com privilégios administrativos já esteja executando na mesma sessão do usuário.
-
 ---
 
 ## Benefícios
