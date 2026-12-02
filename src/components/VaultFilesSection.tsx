@@ -1,5 +1,4 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   ChevronRight,
@@ -100,12 +99,8 @@ export const VaultFilesSection: React.FC<VaultFilesSectionProps> = ({
   );
 
   const handlePickFiles = async () => {
-    const selected = await openDialog({
-      multiple: true,
-      title: "Selecionar imagens, vídeos ou arquivos para criptografar",
-    });
-    if (!selected) return;
-    const paths = Array.isArray(selected) ? selected : [selected];
+    const paths = await api.pickAuthorizedPaths(true, false);
+    if (paths.length === 0) return;
     setBusy(true);
     try {
       const updated = await api.importVaultPaths(paths, currentFolderId);
@@ -119,13 +114,8 @@ export const VaultFilesSection: React.FC<VaultFilesSectionProps> = ({
   };
 
   const handlePickFolder = async () => {
-    const selected = await openDialog({
-      directory: true,
-      multiple: true,
-      title: "Selecionar pasta inteira para criptografar no cofre",
-    });
-    if (!selected) return;
-    const paths = Array.isArray(selected) ? selected : [selected];
+    const paths = await api.pickAuthorizedPaths(true, true);
+    if (paths.length === 0) return;
     setBusy(true);
     try {
       const updated = await api.importVaultPaths(paths, currentFolderId);
@@ -153,11 +143,8 @@ export const VaultFilesSection: React.FC<VaultFilesSectionProps> = ({
 
   const handleExportFile = async (file: VaultFile, e: React.MouseEvent) => {
     e.stopPropagation();
-    const dest = await openDialog({
-      directory: true,
-      title: `Escolher pasta de destino para "${file.name}"`,
-    });
-    if (!dest || Array.isArray(dest)) return;
+    const dest = await api.pickAuthorizedExportDir();
+    if (!dest) return;
     try {
       const outPath = await api.exportVaultFile(file.id, dest);
       onStatusMessage(`Exportado para: ${outPath}`);
@@ -168,11 +155,8 @@ export const VaultFilesSection: React.FC<VaultFilesSectionProps> = ({
 
   const handleExportFolder = async (folder: VaultFolder, e: React.MouseEvent) => {
     e.stopPropagation();
-    const dest = await openDialog({
-      directory: true,
-      title: `Exportar pasta "${folder.name}" para...`,
-    });
-    if (!dest || Array.isArray(dest)) return;
+    const dest = await api.pickAuthorizedExportDir();
+    if (!dest) return;
     try {
       const outPath = await api.exportVaultFolder(folder.id, dest);
       onStatusMessage(`Pasta exportada para: ${outPath}`);

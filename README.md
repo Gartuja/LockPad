@@ -10,7 +10,7 @@
 
 Notas adesivas flutuantes para **Windows** e **Linux** com cofre criptografado oculto, widget estilo Rainmeter na área de trabalho e compartilhamento P2P ponta a ponta pela Internet ou rede local. **100% local-first, código aberto, sem contas e sem servidores na nuvem.**
 
-[![Download](https://img.shields.io/badge/download-v2.2.5-e65c3a?style=flat-square)](https://github.com/Gartuja/LockPad/releases/latest)
+[![Download](https://img.shields.io/badge/download-v2.2.6-e65c3a?style=flat-square)](https://github.com/Gartuja/LockPad/releases/latest)
 [![Platforms](https://img.shields.io/badge/plataforma-Windows%20%7C%20Linux-3b82f6?style=flat-square)](https://github.com/Gartuja/LockPad/releases/latest)
 [![Criptografia](https://img.shields.io/badge/criptografia-Argon2id%20%2B%20XChaCha20--Poly1305-10b981?style=flat-square)](#níveis-de-segurança-e-arquitetura-criptográfica)
 [![Licença](https://img.shields.io/badge/licença-MIT-6366f1?style=flat-square)](LICENSE)
@@ -79,12 +79,13 @@ O LockPad foi construído em **Rust nativo** (sem `println!` em produção e com
 | **Chave Mestra & Recuperação** | DEK aleatória de `256 bits` + Chave de Recuperação `X25519` de 24 caracteres | A chave privada de recuperação nunca é armazenada no disco; o cofre guarda apenas a chave pública efêmera vinculada à DEK. |
 | **Gatilho Discreto (Stealth)** | Entrada silenciosa por digitação em qualquer nota (`Ctrl+Shift+K`) com backoff exponencial | Ao reconhecer a senha mestre na nota pública, a frase é removida antes de gravar no disco; rajadas suspeitas via IPC acionam cooldown e lockout. |
 | **Higiene de Memória RAM** | `Zeroizing` + `ZeroizeOnDrop` em `VaultManifest`, chaves, leitura por faixas (`Range` <= `8 MiB`) e limpeza de DPAPI | Notas descriptografadas, `DEK` e chaves em memória são zeradas ao bloquear (`Ctrl+Shift+L`), no auto-lock ou ao sair; buffers DPAPI são zerados antes de `LocalFree`. |
-| **P2P Ponta a Ponta (E2EE)** | **X25519** + `PSK` endurecida via **Argon2id** (salgada com nonces da sessão) + **SAS** de 6 dígitos + **XChaCha20-Poly1305** | Chaves efêmeras direcionais por sessão resistentes a força bruta offline contra o PIN em cenário MitM, fila FIFO, anti-replay (`seq`) e proteção anti-DoS/desync TCP. |
-| **Histórico Chat em Disco** | **Windows DPAPI** (`CryptProtectData`) + `XChaCha20-Poly1305` / criação atômica `0600` sem TOCTOU (Linux) | Mensagens e arquivos normais ficam criptografados em repouso; itens do Cofre ficam restritos à RAM da sessão ativa e ao próprio Cofre. |
+| **P2P Ponta a Ponta (E2EE)** | **X25519** + `PSK` endurecida via **Argon2id** (salgada com nonces da sessão) + **SAS** de 6 dígitos + **XChaCha20-Poly1305** | Chaves efêmeras direcionais por sessão resistentes a força bruta offline contra o PIN em cenário MitM, fila FIFO, anti-replay (`seq`), limites anti-DoS por mensagem/nota/anexo/sessão e proteção contra desync TCP. |
+| **Histórico Chat em Disco** | **Windows DPAPI** (`CryptProtectData`) + `XChaCha20-Poly1305` / criação atômica `0600` sem TOCTOU (Linux) | Armazenamento criptografado isolado por conversa (`convs/<id>.enc`, sem reescrita global) e itens do Cofre restritos à RAM da sessão ativa. |
 | **Atualizações Verificadas (`Updater`)** | Parsing estrito de URL (`https`), vinculação exata à release oficial + **SHA-256** (`constant-time`), teto anti-Zip-Bomb (`200 MiB`) e execução por argumentos posicionais | Impede redirecionamentos maliciosos (`@/?/#`), adulteração de binários e injeção de comandos nos scripts de atualização Windows/Linux. |
 | **Apagamento Criptográfico** | Remoção da `DEK` empacotada, `manifest.enc`, `p2p.key` e blobs `.lpb`/`.enc` | Como todo dado do cofre já é gravado criptografado com AEAD, destruir a chave e os metadados torna blocos residuais ilegíveis sem depender de sobrescrita em SSDs. |
 | **Anti-Captura & Travas Locais** | `SetWindowDisplayAffinity` (`WDA_EXCLUDEFROMCAPTURE`) na janela principal e em **todas** as pop-outs do cofre, `Hidden + System`, lock `.lockpad.guard` e ACL NTFS `(DE)` | Oculta todas as janelas secretas de capturas padrão do Windows e protege a pasta/executável contra exclusões acidentais enquanto o cofre existir. |
-| **Proteção da Interface & Rotas** | **CSP** restritiva (`script-src 'self'; object-src 'none'`), Sanitização HTML AST, cabeçalhos HTTP sanitizados, bloqueio de symlinks e anti-path-traversal | Bloqueia XSS, acesso cross-origin às mídias internas (`vault://` / `pubmedia://`), falhas por MIME malicioso e fuga de diretórios (`../`). |
+| **Proteção da Interface & Rotas** | **CSP** restritiva (`script-src 'self'; object-src 'none'`), Sanitização HTML AST, validação estrita de `Origin`, `percent-decode` UTF-8 seguro e anti-path-traversal por segmento (`..`) | Bloqueia XSS, acesso cross-origin às mídias internas (`vault://` / `pubmedia://` sem forjar CORS quando `Origin` está ausente), falhas por MIME malicioso e fuga de diretórios sem falsos positivos em nomes com `..`. |
+| **Escopo IPC & Exportação Segura** | Autorização explícita de caminhos no backend (`Dialog` nativo / Drag-and-Drop) e criação atômica exclusiva (`create_new`, bloqueio de symlinks) | Impede leitura ou escrita de arquivos arbitrários via IPC e evita sobrescrita acidental de arquivos existentes ao exportar (`nome (1).ext`). |
 
 ---
 
@@ -99,7 +100,7 @@ O LockPad foi construído em **Rust nativo** (sem `println!` em produção e com
 
 ## Download
 
-Baixe a versão mais recente para **Windows** (`LockPad-v2.2.5-win64.zip` portátil + instalador ou `LockPad_2.2.5_x64-setup.exe`, além do arquivo `SHA256SUMS-windows.txt`) ou **Linux** (`.AppImage`, `.deb`, `.zip` + `SHA256SUMS-linux.txt`) diretamente na página de releases:
+Baixe a versão mais recente para **Windows** (`LockPad-v2.2.6-win64.zip` portátil + instalador ou `LockPad_2.2.6_x64-setup.exe`, além do arquivo `SHA256SUMS-windows.txt`) ou **Linux** (`.AppImage`, `.deb`, `.zip` + `SHA256SUMS-linux.txt`) diretamente na página de releases:
 
 - [Releases Oficiais no GitHub](https://github.com/Gartuja/LockPad/releases/latest)
 

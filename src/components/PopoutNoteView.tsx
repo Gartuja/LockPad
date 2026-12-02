@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { emit, listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { open } from "@tauri-apps/plugin-dialog";
 import { api } from "../api";
 import type { Language, NoteAttachment, StickyNote } from "../types";
 import { NoteCard } from "./NoteCard";
@@ -148,9 +147,8 @@ export const PopoutNoteView: React.FC<PopoutNoteViewProps> = ({
 
   const handleAttachFiles = async (targetNoteId: string) => {
     try {
-      const selected = await open({ multiple: true });
-      if (!selected) return;
-      const paths = Array.isArray(selected) ? selected : [selected];
+      const paths = await api.pickAuthorizedPaths(true, false);
+      if (paths.length === 0) return;
       if (isVault) {
         const manifest = await api.attachVaultNoteFiles(targetNoteId, paths);
         const updated = manifest.notes.find((n) => n.id === targetNoteId);
@@ -204,8 +202,8 @@ export const PopoutNoteView: React.FC<PopoutNoteViewProps> = ({
 
   const handleExportAttachment = async (att: NoteAttachment) => {
     try {
-      const dir = await open({ directory: true, multiple: false });
-      if (!dir || Array.isArray(dir)) return;
+      const dir = await api.pickAuthorizedExportDir();
+      if (!dir) return;
       if (isVault) {
         await api.exportVaultFile(att.id, dir);
       } else {

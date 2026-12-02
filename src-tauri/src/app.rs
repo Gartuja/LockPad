@@ -3,10 +3,14 @@ use crate::p2p::{signal_poll, signal_post, P2pManager, P2pSnapshot, SignalPollRe
 use crate::updater::{self, UpdateCheckResult};
 use crate::vault::VaultManager;
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_dialog::DialogExt;
 use zeroize::Zeroizing;
+
+const MAX_AUTHORIZED_PATHS: usize = 256;
 
 struct AppRuntime {
     vault: Arc<VaultManager>,
@@ -16,6 +20,88 @@ struct AppRuntime {
     uninstall_gate_mode: bool,
     pinned_overlays: Mutex<HashSet<String>>,
     desktop_widgets: Mutex<HashSet<String>>,
+    allowed_read_paths: Mutex<Vec<PathBuf>>,
+    allowed_export_dirs: Mutex<Vec<PathBuf>>,
+}
+
+impl AppRuntime {
+    fn register_read_paths(&self, paths: &[PathBuf]) {
+        let Ok(mut allowed) = self.allowed_read_paths.lock() else {
+            return;
+        };
+        for p in paths {
+            if let Ok(canon) = std::fs::canonicalize(p) {
+                if !allowed.iter().any(|existing| existing == &canon) {
+                    if allowed.len() >= MAX_AUTHORIZED_PATHS {
+                        allowed.remove(0);
+                    }
+                    allowed.push(canon);
+                }
+            }
+        }
+    }
+
+    fn register_export_dir(&self, dir: &Path) {
+        let Ok(mut allowed) = self.allowed_export_dirs.lock() else {
+            return;
+        };
+        if let Ok(canon) = std::fs::canonicalize(dir) {
+            if canon.is_dir() && !allowed.iter().any(|existing| existing == &canon) {
+                if allowed.len() >= MAX_AUTHORIZED_PATHS {
+                    allowed.remove(0);
+                }
+                allowed.push(canon);
+            }
+        }
+    }
+
+    fn authorize_read_paths(&self, paths: &[String]) -> Result<(), String> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let allowed = self
+            .allowed_read_paths
+            .lock()
+            .map_err(|_| "Lock poisoned".to_string())?;
+        for raw in paths {
+            let p = Path::new(raw);
+            let Ok(canon) = std::fs::canonicalize(p) else {
+                return Err("Caminho inválido ou inacessível.".to_string());
+            };
+            let ok = allowed
+                .iter()
+                .any(|base| &canon == base || (base.is_dir() && canon.starts_with(base)));
+            if !ok {
+                return Err("Acesso ao caminho não autorizado pelo usuário.".to_string());
+            }
+        }
+        Ok(())
+    }
+
+    fn authorize_export_dir(&self, dest_dir: &str) -> Result<String, String> {
+        let p = Path::new(dest_dir);
+        if std::fs::symlink_metadata(p)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(true)
+        {
+            return Err("Pasta de destino inválida.".to_string());
+        }
+        let Ok(canon) = std::fs::canonicalize(p) else {
+            return Err("Pasta de destino inválida.".to_string());
+        };
+        if !canon.is_dir() {
+            return Err("Pasta de destino inválida.".to_string());
+        }
+        let allowed = self
+            .allowed_export_dirs
+            .lock()
+            .map_err(|_| "Lock poisoned".to_string())?;
+        if allowed.iter().any(|d| d == &canon) {
+            Ok(canon.to_string_lossy().to_string())
+        } else {
+            Err("Pasta de exportação não autorizada pelo usuário.".to_string())
+        }
+    }
 }
 
 fn trigger_intrusion_lockdown(app: &AppHandle, runtime: &Arc<AppRuntime>, _reason: &str) {
@@ -36,22 +122,26 @@ fn check_vault_intrusion(app: &AppHandle, state: &Arc<AppRuntime>, err: &str) {
     }
 }
 
-fn validated_webview_origin(request: &tauri::http::Request<Vec<u8>>) -> Result<&'static str, ()> {
+fn validated_webview_origin(
+    request: &tauri::http::Request<Vec<u8>>,
+) -> Result<Option<&'static str>, ()> {
     let Some(origin_hdr) = request.headers().get("origin").and_then(|v| v.to_str().ok()) else {
-        return Ok("http://tauri.localhost");
+        // Non-CORS same-origin element loads (<img>, <video>, <audio>) often omit Origin;
+        // omit Access-Control-Allow-Origin rather than fabricating a trusted origin header.
+        return Ok(None);
     };
     match origin_hdr {
-        "http://tauri.localhost" => Ok("http://tauri.localhost"),
-        "https://tauri.localhost" => Ok("https://tauri.localhost"),
-        "tauri://localhost" => Ok("tauri://localhost"),
-        "http://localhost:1420" => Ok("http://localhost:1420"),
-        "http://127.0.0.1:1420" => Ok("http://127.0.0.1:1420"),
+        "http://tauri.localhost" => Ok(Some("http://tauri.localhost")),
+        "https://tauri.localhost" => Ok(Some("https://tauri.localhost")),
+        "tauri://localhost" => Ok(Some("tauri://localhost")),
+        "http://localhost:1420" => Ok(Some("http://localhost:1420")),
+        "http://127.0.0.1:1420" => Ok(Some("http://127.0.0.1:1420")),
         _ => Err(()),
     }
 }
 
 fn has_path_traversal(raw: &str) -> bool {
-    raw.contains("..") || raw.contains('\\') || raw.contains('\0')
+    raw.contains('\\') || raw.contains('\0') || raw.split('/').any(|seg| seg == "..")
 }
 
 #[cfg(target_os = "windows")]
@@ -715,11 +805,84 @@ fn delete_vault_folder(
 }
 
 #[tauri::command]
+async fn pick_authorized_paths(
+    app: AppHandle,
+    multiple: bool,
+    directory: bool,
+    state: State<'_, Arc<AppRuntime>>,
+) -> Result<Vec<String>, String> {
+    let app_clone = app.clone();
+    let picked: Vec<PathBuf> = tauri::async_runtime::spawn_blocking(move || {
+        let builder = app_clone.dialog().file();
+        if directory {
+            if multiple {
+                builder
+                    .blocking_pick_folders()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|fp| fp.into_path().ok())
+                    .collect()
+            } else {
+                builder
+                    .blocking_pick_folder()
+                    .and_then(|fp| fp.into_path().ok())
+                    .into_iter()
+                    .collect()
+            }
+        } else if multiple {
+            builder
+                .blocking_pick_files()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|fp| fp.into_path().ok())
+                .collect()
+        } else {
+            builder
+                .blocking_pick_file()
+                .and_then(|fp| fp.into_path().ok())
+                .into_iter()
+                .collect()
+        }
+    })
+    .await
+    .map_err(|e| format!("Falha ao abrir seletor: {e}"))?;
+
+    state.register_read_paths(&picked);
+    Ok(picked
+        .into_iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect())
+}
+
+#[tauri::command]
+async fn pick_authorized_export_dir(
+    app: AppHandle,
+    state: State<'_, Arc<AppRuntime>>,
+) -> Result<Option<String>, String> {
+    let app_clone = app.clone();
+    let picked: Option<PathBuf> = tauri::async_runtime::spawn_blocking(move || {
+        app_clone
+            .dialog()
+            .file()
+            .blocking_pick_folder()
+            .and_then(|fp| fp.into_path().ok())
+    })
+    .await
+    .map_err(|e| format!("Falha ao abrir seletor de pasta: {e}"))?;
+
+    if let Some(ref dir) = picked {
+        state.register_export_dir(dir);
+    }
+    Ok(picked.map(|p| p.to_string_lossy().to_string()))
+}
+
+#[tauri::command]
 fn import_vault_paths(
     paths: Vec<String>,
     folder_id: Option<String>,
     state: State<Arc<AppRuntime>>,
 ) -> Result<VaultManifest, String> {
+    state.authorize_read_paths(&paths)?;
     state.vault.import_paths(paths, folder_id)
 }
 
@@ -750,7 +913,8 @@ fn export_vault_file(
     dest_dir: String,
     state: State<Arc<AppRuntime>>,
 ) -> Result<String, String> {
-    state.vault.export_file_to_dir(&file_id, &dest_dir)
+    let authorized_dir = state.authorize_export_dir(&dest_dir)?;
+    state.vault.export_file_to_dir(&file_id, &authorized_dir)
 }
 
 #[tauri::command]
@@ -759,7 +923,8 @@ fn export_vault_folder(
     dest_dir: String,
     state: State<Arc<AppRuntime>>,
 ) -> Result<String, String> {
-    state.vault.export_folder_to_dir(&folder_id, &dest_dir)
+    let authorized_dir = state.authorize_export_dir(&dest_dir)?;
+    state.vault.export_folder_to_dir(&folder_id, &authorized_dir)
 }
 
 #[tauri::command]
@@ -768,6 +933,7 @@ fn attach_public_files(
     paths: Vec<String>,
     state: State<Arc<AppRuntime>>,
 ) -> Result<Vec<StickyNote>, String> {
+    state.authorize_read_paths(&paths)?;
     state.vault.attach_public_files(&note_id, paths)
 }
 
@@ -787,9 +953,10 @@ fn export_public_attachment(
     dest_dir: String,
     state: State<Arc<AppRuntime>>,
 ) -> Result<String, String> {
+    let authorized_dir = state.authorize_export_dir(&dest_dir)?;
     state
         .vault
-        .export_public_attachment(&stored_name, &original_name, &dest_dir)
+        .export_public_attachment(&stored_name, &original_name, &authorized_dir)
 }
 
 #[tauri::command]
@@ -798,6 +965,7 @@ fn attach_vault_note_files(
     paths: Vec<String>,
     state: State<Arc<AppRuntime>>,
 ) -> Result<VaultManifest, String> {
+    state.authorize_read_paths(&paths)?;
     state.vault.attach_vault_note_files(&note_id, paths)
 }
 
@@ -951,6 +1119,7 @@ fn p2p_send_note(
 
 #[tauri::command]
 fn p2p_send_files(paths: Vec<String>, state: State<Arc<AppRuntime>>) -> Result<P2pSnapshot, String> {
+    state.authorize_read_paths(&paths)?;
     state.p2p.send_local_files(paths)
 }
 
@@ -984,7 +1153,10 @@ fn p2p_export_file(
     dest_dir: String,
     state: State<Arc<AppRuntime>>,
 ) -> Result<String, String> {
-    state.p2p.export_incoming_to_dir(&transfer_id, &dest_dir)
+    let authorized_dir = state.authorize_export_dir(&dest_dir)?;
+    state
+        .p2p
+        .export_incoming_to_dir(&transfer_id, &authorized_dir)
 }
 
 #[tauri::command]
@@ -1148,11 +1320,12 @@ fn percent_decode_path(raw: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = &raw[i + 1..i + 3];
-            if let Ok(b) = u8::from_str_radix(hex, 16) {
-                out.push(b);
-                i += 3;
-                continue;
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(b) = u8::from_str_radix(hex, 16) {
+                    out.push(b);
+                    i += 3;
+                    continue;
+                }
             }
         }
         out.push(bytes[i]);
@@ -1176,6 +1349,16 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) =
+                    event
+                {
+                    let runtime = window.app_handle().state::<Arc<AppRuntime>>();
+                    runtime.register_read_paths(paths);
+                }
+            }
+        })
         .register_uri_scheme_protocol("vault", |ctx, request| {
             let app = ctx.app_handle();
             let runtime = app.state::<Arc<AppRuntime>>();
@@ -1184,8 +1367,9 @@ pub fn run() {
                 return build_http_response(403, None, None, None, true, false, b"Forbidden".to_vec());
             };
 
-            let raw_path = percent_decode_path(request.uri().path());
-            if has_path_traversal(&raw_path) {
+            let uri_path = request.uri().path();
+            let raw_path = percent_decode_path(uri_path);
+            if has_path_traversal(uri_path) || has_path_traversal(&raw_path) {
                 trigger_intrusion_lockdown(app, &runtime, "Vault path traversal");
                 return build_http_response(403, None, None, None, true, false, b"Forbidden".to_vec());
             }
@@ -1238,7 +1422,7 @@ pub fn run() {
                 return build_http_response(
                     200,
                     Some(&vf.mime_type),
-                    Some(allowed_origin),
+                    allowed_origin,
                     None,
                     true,
                     true,
@@ -1255,7 +1439,7 @@ pub fn run() {
                         return build_http_response(
                             206,
                             Some(&mime),
-                            Some(allowed_origin),
+                            allowed_origin,
                             Some(format!("bytes {start}-{end}/{total_len}")),
                             true,
                             true,
@@ -1282,7 +1466,7 @@ pub fn run() {
                         build_http_response(
                             206,
                             Some(&mime),
-                            Some(allowed_origin),
+                            allowed_origin,
                             Some(format!("bytes 0-{end}/{total_len}")),
                             true,
                             true,
@@ -1299,7 +1483,7 @@ pub fn run() {
                     build_http_response(
                         200,
                         Some(&mime),
-                        Some(allowed_origin),
+                        allowed_origin,
                         None,
                         true,
                         true,
@@ -1318,8 +1502,9 @@ pub fn run() {
                 return build_http_response(403, None, None, None, false, false, b"Forbidden".to_vec());
             };
 
-            let raw_decoded = percent_decode_path(request.uri().path());
-            if has_path_traversal(&raw_decoded) {
+            let uri_path = request.uri().path();
+            let raw_decoded = percent_decode_path(uri_path);
+            if has_path_traversal(uri_path) || has_path_traversal(&raw_decoded) {
                 trigger_intrusion_lockdown(app, &runtime, "Public media path traversal");
                 return build_http_response(403, None, None, None, false, false, b"Forbidden".to_vec());
             }
@@ -1352,7 +1537,7 @@ pub fn run() {
                 return build_http_response(
                     200,
                     Some(&mime),
-                    Some(allowed_origin),
+                    allowed_origin,
                     None,
                     false,
                     true,
@@ -1374,7 +1559,7 @@ pub fn run() {
                         return build_http_response(
                             206,
                             Some(&mime),
-                            Some(allowed_origin),
+                            allowed_origin,
                             Some(format!("bytes {start}-{end}/{total}")),
                             false,
                             true,
@@ -1400,7 +1585,7 @@ pub fn run() {
                     Ok(()) => build_http_response(
                         206,
                         Some(&mime),
-                        Some(allowed_origin),
+                        allowed_origin,
                         Some(format!("bytes 0-{}/{total}", len - 1)),
                         false,
                         true,
@@ -1415,7 +1600,7 @@ pub fn run() {
                 Ok(_) => build_http_response(
                     200,
                     Some(&mime),
-                    Some(allowed_origin),
+                    allowed_origin,
                     None,
                     false,
                     true,
@@ -1452,6 +1637,8 @@ pub fn run() {
                 uninstall_gate_mode,
                 pinned_overlays: Mutex::new(HashSet::new()),
                 desktop_widgets: Mutex::new(HashSet::new()),
+                allowed_read_paths: Mutex::new(Vec::new()),
+                allowed_export_dirs: Mutex::new(Vec::new()),
             });
 
             if uninstall_gate_mode {
@@ -1610,6 +1797,8 @@ pub fn run() {
             create_vault_folder,
             rename_vault_folder,
             delete_vault_folder,
+            pick_authorized_paths,
+            pick_authorized_export_dir,
             import_vault_paths,
             import_vault_bytes,
             delete_vault_file,
@@ -1661,7 +1850,16 @@ pub fn run() {
 
 #[cfg(test)]
 mod app_tests {
-    use super::{extract_blob_id, has_path_traversal, sanitize_http_mime};
+    use super::{
+        extract_blob_id, has_path_traversal, percent_decode_path, sanitize_http_mime,
+        validated_webview_origin, AppRuntime,
+    };
+    use crate::p2p::P2pManager;
+    use crate::vault::VaultManager;
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::{Arc, Mutex};
+    use uuid::Uuid;
 
     #[test]
     fn extract_blob_id_decodes_windows_convert_file_src_paths() {
@@ -1676,11 +1874,51 @@ mod app_tests {
     }
 
     #[test]
-    fn path_traversal_guard_catches_escape_sequences() {
+    fn percent_decode_handles_multibyte_utf8_after_percent_without_panicking() {
+        assert_eq!(percent_decode_path("/blob/%é"), "/blob/%é");
+        assert_eq!(percent_decode_path("/blob/%aé"), "/blob/%aé");
+        assert_eq!(percent_decode_path("/blob/%"), "/blob/%");
+        assert_eq!(percent_decode_path("/blob/%GG"), "/blob/%GG");
+        assert_eq!(percent_decode_path("/blob/caf%C3%A9"), "/blob/café");
+    }
+
+    #[test]
+    fn path_traversal_guard_catches_escape_sequences_without_false_positives() {
         assert!(has_path_traversal("/blob/../../etc/passwd"));
+        assert!(has_path_traversal("/blob/../secret"));
+        assert!(has_path_traversal(".."));
+        assert!(has_path_traversal("/.."));
         assert!(has_path_traversal("..\\vault.meta"));
         assert!(has_path_traversal("abc\0def"));
         assert!(!has_path_traversal("/blob/123_foto-limpa.png"));
+        assert!(!has_path_traversal("/blob/123_ferias..2026.png"));
+        assert!(!has_path_traversal("/blob/v1..v2/nota..final.txt"));
+    }
+
+    #[test]
+    fn origin_validator_omits_cors_header_when_missing_and_blocks_untrusted() {
+        let no_origin = tauri::http::Request::builder()
+            .uri("vault://localhost/blob/test")
+            .body(Vec::new())
+            .unwrap();
+        assert_eq!(validated_webview_origin(&no_origin), Ok(None));
+
+        let valid_origin = tauri::http::Request::builder()
+            .uri("vault://localhost/blob/test")
+            .header("origin", "http://tauri.localhost")
+            .body(Vec::new())
+            .unwrap();
+        assert_eq!(
+            validated_webview_origin(&valid_origin),
+            Ok(Some("http://tauri.localhost"))
+        );
+
+        let bad_origin = tauri::http::Request::builder()
+            .uri("vault://localhost/blob/test")
+            .header("origin", "https://evil.example")
+            .body(Vec::new())
+            .unwrap();
+        assert_eq!(validated_webview_origin(&bad_origin), Err(()));
     }
 
     #[test]
@@ -1691,5 +1929,74 @@ mod app_tests {
             "application/octet-stream"
         );
         assert_eq!(sanitize_http_mime("not-a-mime"), "application/octet-stream");
+    }
+
+    #[test]
+    fn path_authorization_restricts_arbitrary_reads_and_exports() {
+        let base = std::env::temp_dir().join(format!("lp_auth_{}", Uuid::new_v4()));
+        let auth_dir = base.join("picked_dir");
+        let export_dir = base.join("export_dir");
+        let secret_file = base.join("unpicked_secret.txt");
+        let picked_file = base.join("picked.txt");
+        let child_file = auth_dir.join("inside.txt");
+        let sibling_dir = base.join("picked_dir_extra");
+        let sibling_file = sibling_dir.join("outside.txt");
+
+        std::fs::create_dir_all(&auth_dir).unwrap();
+        std::fs::create_dir_all(&export_dir).unwrap();
+        std::fs::create_dir_all(&sibling_dir).unwrap();
+        std::fs::write(&secret_file, b"secret").unwrap();
+        std::fs::write(&picked_file, b"ok").unwrap();
+        std::fs::write(&child_file, b"inside").unwrap();
+        std::fs::write(&sibling_file, b"outside").unwrap();
+
+        let vault_dir = base.join("vault_data");
+        let vault = Arc::new(VaultManager::new(vault_dir).unwrap());
+        let p2p = P2pManager::new(vault.clone()).unwrap();
+        let runtime = AppRuntime {
+            vault,
+            p2p,
+            auto_lock_seconds: AtomicU64::new(0),
+            screen_protect_pref: AtomicBool::new(true),
+            uninstall_gate_mode: false,
+            pinned_overlays: Mutex::new(HashSet::new()),
+            desktop_widgets: Mutex::new(HashSet::new()),
+            allowed_read_paths: Mutex::new(Vec::new()),
+            allowed_export_dirs: Mutex::new(Vec::new()),
+        };
+
+        assert!(runtime
+            .authorize_read_paths(&[secret_file.to_string_lossy().to_string()])
+            .is_err());
+        assert!(runtime
+            .authorize_export_dir(&export_dir.to_string_lossy())
+            .is_err());
+
+        runtime.register_read_paths(&[picked_file.clone(), auth_dir.clone()]);
+        runtime.register_export_dir(&export_dir);
+
+        assert!(runtime
+            .authorize_read_paths(&[picked_file.to_string_lossy().to_string()])
+            .is_ok());
+        assert!(runtime
+            .authorize_read_paths(&[child_file.to_string_lossy().to_string()])
+            .is_ok());
+        assert!(runtime
+            .authorize_read_paths(&[auth_dir.to_string_lossy().to_string()])
+            .is_ok());
+        assert!(runtime
+            .authorize_read_paths(&[sibling_file.to_string_lossy().to_string()])
+            .is_err());
+        assert!(runtime
+            .authorize_read_paths(&[secret_file.to_string_lossy().to_string()])
+            .is_err());
+        assert!(runtime
+            .authorize_export_dir(&export_dir.to_string_lossy())
+            .is_ok());
+        assert!(runtime
+            .authorize_export_dir(&auth_dir.to_string_lossy())
+            .is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -38,6 +38,10 @@ export const api = {
     invoke<VaultManifest>("rename_vault_folder", { folderId, name }),
   deleteVaultFolder: (folderId: string) =>
     invoke<VaultManifest>("delete_vault_folder", { folderId }),
+  pickAuthorizedPaths: (multiple: boolean, directory = false) =>
+    invoke<string[]>("pick_authorized_paths", { multiple, directory }),
+  pickAuthorizedExportDir: () =>
+    invoke<string | null>("pick_authorized_export_dir"),
   importVaultPaths: (paths: string[], folderId: string | null) =>
     invoke<VaultManifest>("import_vault_paths", { paths, folderId }),
   importVaultBytes: (

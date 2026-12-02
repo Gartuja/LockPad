@@ -1229,13 +1229,60 @@ impl VaultManager {
         Ok((file_meta.mime_type, file_meta.size_bytes, out))
     }
 
-    fn validate_export_target(dest: &Path) -> Result<(), String> {
-        if let Ok(meta) = fs::symlink_metadata(dest) {
-            if meta.file_type().is_symlink() {
-                return Err("Destino de exportação recusado (link simbólico).".to_string());
+    pub fn allocate_unique_export_file(
+        dir: &Path,
+        safe_name: &str,
+    ) -> Result<(PathBuf, File), String> {
+        let clean = sanitize_filename(safe_name);
+        let p = Path::new(&clean);
+        let stem = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("arquivo");
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| !e.is_empty());
+
+        for attempt in 0u32..10_000 {
+            let candidate_name = if attempt == 0 {
+                clean.clone()
+            } else if let Some(e) = ext {
+                format!("{stem} ({attempt}).{e}")
+            } else {
+                format!("{stem} ({attempt})")
+            };
+            let candidate = dir.join(&candidate_name);
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => return Ok((candidate, file)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("Falha ao criar arquivo de exportação: {e}")),
             }
         }
-        Ok(())
+        Err("Muitos arquivos com o mesmo nome na pasta de destino.".to_string())
+    }
+
+    fn allocate_unique_export_dir(parent: &Path, safe_name: &str) -> Result<PathBuf, String> {
+        let clean = sanitize_filename(safe_name);
+        for attempt in 0u32..10_000 {
+            let candidate_name = if attempt == 0 {
+                clean.clone()
+            } else {
+                format!("{clean} ({attempt})")
+            };
+            let candidate = parent.join(&candidate_name);
+            match fs::create_dir(&candidate) {
+                Ok(()) => return Ok(candidate),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("Create export dir failed: {e}")),
+            }
+        }
+        Err("Muitas pastas com o mesmo nome no destino.".to_string())
     }
 
     pub fn export_file_to_dir(&self, file_id: &str, dest_dir: &str) -> Result<String, String> {
@@ -1264,9 +1311,11 @@ impl VaultManager {
             (guard.data_dir.clone(), dek, vf)
         };
 
-        let target_path = dir_path.join(sanitize_filename(&vf.name));
-        Self::validate_export_target(&target_path)?;
-        Self::decrypt_blob_to_path(&data_dir, &dek, &vf, &target_path)?;
+        let (target_path, out) = Self::allocate_unique_export_file(&dir_path, &vf.name)?;
+        if let Err(err) = Self::decrypt_blob_to_file(&data_dir, &dek, &vf, out) {
+            let _ = fs::remove_file(&target_path);
+            return Err(err);
+        }
         Ok(target_path.to_string_lossy().to_string())
     }
 
@@ -1296,9 +1345,7 @@ impl VaultManager {
             .find(|f| f.id == folder_id)
             .ok_or_else(|| "Pasta não encontrada.".to_string())?;
 
-        let root_dest = dir_path_root.join(sanitize_filename(&root_folder.name));
-        Self::validate_export_target(&root_dest)?;
-        fs::create_dir_all(&root_dest).map_err(|e| format!("Create export dir failed: {e}"))?;
+        let root_dest = Self::allocate_unique_export_dir(&dir_path_root, &root_folder.name)?;
 
         let mut folder_paths: HashMap<String, PathBuf> = HashMap::new();
         folder_paths.insert(root_folder.id.clone(), root_dest.clone());
@@ -1312,10 +1359,7 @@ impl VaultManager {
                 }
                 if let Some(pid) = &f.parent_id {
                     if let Some(parent_path) = folder_paths.get(pid).cloned() {
-                        let this_path = parent_path.join(sanitize_filename(&f.name));
-                        Self::validate_export_target(&this_path)?;
-                        fs::create_dir_all(&this_path)
-                            .map_err(|e| format!("Create subfolder failed: {e}"))?;
+                        let this_path = Self::allocate_unique_export_dir(&parent_path, &f.name)?;
                         folder_paths.insert(f.id.clone(), this_path);
                         progress = true;
                     }
@@ -1326,9 +1370,11 @@ impl VaultManager {
         for file in &manifest.files {
             if let Some(fid) = &file.folder_id {
                 if let Some(dir_path) = folder_paths.get(fid) {
-                    let out_path = dir_path.join(sanitize_filename(&file.name));
-                    Self::validate_export_target(&out_path)?;
-                    Self::decrypt_blob_to_path(&data_dir, &dek, file, &out_path)?;
+                    let (out_path, out) = Self::allocate_unique_export_file(dir_path, &file.name)?;
+                    if let Err(err) = Self::decrypt_blob_to_file(&data_dir, &dek, file, out) {
+                        let _ = fs::remove_file(&out_path);
+                        return Err(err);
+                    }
                 }
             }
         }
@@ -1336,20 +1382,14 @@ impl VaultManager {
         Ok(root_dest.to_string_lossy().to_string())
     }
 
-    fn decrypt_blob_to_path(
+    fn decrypt_blob_to_file(
         data_dir: &Path,
         dek: &[u8; 32],
         vf: &VaultFile,
-        dest: &Path,
+        mut out: File,
     ) -> Result<(), String> {
-        let mut out = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(dest)
-            .map_err(|e| format!("Create output file failed: {e}"))?;
-
         if vf.size_bytes == 0 {
+            out.sync_all().map_err(|e| format!("Sync output failed: {e}"))?;
             return Ok(());
         }
 
@@ -1530,9 +1570,17 @@ impl VaultManager {
         if !src.is_file() {
             return Err("Arquivo anexo não encontrado.".to_string());
         }
-        let dest = dir_path.join(sanitize_filename(original_name));
-        Self::validate_export_target(&dest)?;
-        fs::copy(&src, &dest).map_err(|e| format!("Falha ao exportar anexo: {e}"))?;
+        let (dest, mut out_file) = Self::allocate_unique_export_file(&dir_path, original_name)?;
+        let mut src_file =
+            File::open(&src).map_err(|e| format!("Falha ao abrir anexo para exportar: {e}"))?;
+        if let Err(err) = std::io::copy(&mut src_file, &mut out_file)
+            .and_then(|_| out_file.sync_all())
+            .map_err(|e| format!("Falha ao exportar anexo: {e}"))
+        {
+            drop(out_file);
+            let _ = fs::remove_file(&dest);
+            return Err(err);
+        }
         Ok(dest.to_string_lossy().to_string())
     }
 
@@ -2085,6 +2133,22 @@ mod tests {
         let (_mime, total, slice) = vm.read_blob_range(&file_id, start, end).unwrap();
         assert_eq!(total as usize, big_payload.len());
         assert_eq!(slice.as_slice(), &big_payload[(start as usize)..=(end as usize)]);
+
+        // Collision-safe export must auto-rename ("video_fake (1).mp4") instead of overwriting
+        let export_dir = std::env::temp_dir().join(format!("lockpad_exp_col_{}", Uuid::new_v4()));
+        fs::create_dir_all(&export_dir).unwrap();
+        let exported_first = vm
+            .export_file_to_dir(&file_id, &export_dir.to_string_lossy())
+            .unwrap();
+        let exported_second = vm
+            .export_file_to_dir(&file_id, &export_dir.to_string_lossy())
+            .unwrap();
+        assert_ne!(exported_first, exported_second);
+        assert!(exported_first.ends_with("video_fake.mp4"));
+        assert!(exported_second.ends_with("video_fake (1).mp4"));
+        assert_eq!(fs::read(&exported_first).unwrap(), big_payload);
+        assert_eq!(fs::read(&exported_second).unwrap(), big_payload);
+        let _ = fs::remove_dir_all(&export_dir);
 
         // Attach & remove encrypted files on a vault sticky note
         let mut m3 = vm.get_manifest().unwrap();

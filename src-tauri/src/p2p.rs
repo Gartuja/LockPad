@@ -28,6 +28,15 @@ const P2P_MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
 const WEBRTC_CHUNK_SIZE: usize = 32 * 1024;
 const P2P_MAX_INCOMING_BYTES: u64 = 512 * 1024 * 1024;
 const P2P_MAX_DISCOVERED_PEERS: usize = 64;
+const P2P_MAX_CHAT_TEXT_BYTES: usize = 64 * 1024;
+const P2P_MAX_NOTE_TITLE_BYTES: usize = 1024;
+const P2P_MAX_NOTE_CONTENT_BYTES: usize = 512 * 1024;
+const P2P_MAX_NOTE_CHECKLIST_ITEMS: usize = 500;
+const P2P_MAX_NOTE_CHECKLIST_ITEM_BYTES: usize = 4 * 1024;
+const P2P_MAX_NOTE_ATTACHMENTS: usize = 32;
+const P2P_MAX_SESSION_MESSAGES: usize = 1000;
+const P2P_MAX_SESSION_TRANSFERS: usize = 200;
+const P2P_MAX_SAVED_CONVERSATIONS: usize = 100;
 const P2P_IDLE_TIMEOUT_ERR: &str = "__LP2P_IDLE_TIMEOUT__";
 const PIN_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
@@ -912,7 +921,45 @@ fn ensure_history_key(hist_dir: &Path) -> Option<Zeroizing<[u8; 32]>> {
     Some(key)
 }
 
-fn load_encrypted_history(hist_dir: &Path, key: &[u8; 32]) -> Vec<SavedP2pConversation> {
+fn convs_dir(hist_dir: &Path) -> PathBuf {
+    hist_dir.join("convs")
+}
+
+fn conversation_file_path(hist_dir: &Path, conv_id: &str) -> PathBuf {
+    let safe_id = sanitize_filename(conv_id);
+    convs_dir(hist_dir).join(format!("{safe_id}.enc"))
+}
+
+fn delete_conversation_file(hist_dir: &Path, conv_id: &str) {
+    let path = conversation_file_path(hist_dir, conv_id);
+    if path.exists() {
+        let _ = fs::remove_file(&path);
+    }
+}
+
+fn save_single_conversation(
+    hist_dir: &Path,
+    key: &[u8; 32],
+    conv: &SavedP2pConversation,
+) -> Result<(), String> {
+    let dir = convs_dir(hist_dir);
+    ensure_private_dir(&dir)?;
+    let safe_id = sanitize_filename(&conv.id);
+    let aad = format!("LP2P-CONV-V1|{safe_id}");
+    let json = Zeroizing::new(serde_json::to_vec(conv).map_err(|e| e.to_string())?);
+    let nonce = random_bytes::<24>();
+    let ct = encrypt_aead(key, &nonce, &json, aad.as_bytes())?;
+    let mut out = Vec::with_capacity(24 + ct.len());
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ct);
+    atomic_write(&dir.join(format!("{safe_id}.enc")), &out)?;
+    if !cfg!(test) {
+        apply_vault_fs_protection(hist_dir, false);
+    }
+    Ok(())
+}
+
+fn load_legacy_history_file(hist_dir: &Path, key: &[u8; 32]) -> Vec<SavedP2pConversation> {
     let path = hist_dir.join("history.enc");
     let Ok(raw) = fs::read(&path) else {
         return Vec::new();
@@ -928,23 +975,101 @@ fn load_encrypted_history(hist_dir: &Path, key: &[u8; 32]) -> Vec<SavedP2pConver
     serde_json::from_slice::<Vec<SavedP2pConversation>>(&pt).unwrap_or_default()
 }
 
-fn save_encrypted_history(
-    hist_dir: &Path,
-    key: &[u8; 32],
-    convs: &[SavedP2pConversation],
-) -> Result<(), String> {
-    let _ = ensure_private_dir(hist_dir);
-    let json = Zeroizing::new(serde_json::to_vec(convs).map_err(|e| e.to_string())?);
-    let nonce = random_bytes::<24>();
-    let ct = encrypt_aead(key, &nonce, &json, b"LP2P-HISTORY-V1")?;
-    let mut out = Vec::with_capacity(24 + ct.len());
-    out.extend_from_slice(&nonce);
-    out.extend_from_slice(&ct);
-    atomic_write(&hist_dir.join("history.enc"), &out)?;
-    if !cfg!(test) {
-        apply_vault_fs_protection(hist_dir, false);
+fn load_all_conversations(hist_dir: &Path, key: &[u8; 32]) -> Vec<SavedP2pConversation> {
+    let mut loaded: Vec<SavedP2pConversation> = Vec::new();
+    let dir = convs_dir(hist_dir);
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("enc") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Ok(raw) = fs::read(&path) else {
+                continue;
+            };
+            if raw.len() < 24 + 16 {
+                continue;
+            }
+            let mut nonce = [0u8; 24];
+            nonce.copy_from_slice(&raw[..24]);
+            let aad = format!("LP2P-CONV-V1|{stem}");
+            if let Ok(pt) = decrypt_aead(key, &nonce, &raw[24..], aad.as_bytes()) {
+                if let Ok(conv) = serde_json::from_slice::<SavedP2pConversation>(&pt) {
+                    if !loaded.iter().any(|c| c.id == conv.id) {
+                        loaded.push(conv);
+                    }
+                }
+            }
+        }
     }
-    Ok(())
+
+    // Auto-migrate legacy single-file history.enc once to per-conversation files
+    let legacy_path = hist_dir.join("history.enc");
+    if legacy_path.exists() {
+        let legacy_convs = load_legacy_history_file(hist_dir, key);
+        for conv in legacy_convs {
+            if !loaded.iter().any(|c| c.id == conv.id) {
+                let _ = save_single_conversation(hist_dir, key, &conv);
+                loaded.push(conv);
+            }
+        }
+        let _ = fs::remove_file(&legacy_path);
+    }
+
+    loaded.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    while loaded.len() > P2P_MAX_SAVED_CONVERSATIONS {
+        if let Some(evicted) = loaded.pop() {
+            for tr in &evicted.transfers {
+                for att in &tr.attachments {
+                    delete_encrypted_blob(hist_dir, &att.id);
+                }
+            }
+            delete_conversation_file(hist_dir, &evicted.id);
+        }
+    }
+    loaded
+}
+
+fn push_capped_message(messages: &mut Vec<P2pChatMessage>, msg: P2pChatMessage) {
+    messages.push(msg);
+    if messages.len() > P2P_MAX_SESSION_MESSAGES {
+        let excess = messages.len() - P2P_MAX_SESSION_MESSAGES;
+        messages.drain(..excess);
+    }
+}
+
+fn push_capped_transfer(g: &mut P2pInner, item: P2pTransferItem) {
+    g.transfers.insert(0, item);
+    while g.transfers.len() > P2P_MAX_SESSION_TRANSFERS {
+        if let Some(evicted) = g.transfers.pop() {
+            for att in &evicted.attachments {
+                g.incoming_blobs.remove(&att.id);
+            }
+            g.incoming_blobs.remove(&evicted.id);
+        }
+    }
+}
+
+fn valid_note_payload(
+    id: &str,
+    title: &str,
+    content: &str,
+    color: &str,
+    checklist: &[ChecklistItem],
+    attachments_len: usize,
+) -> bool {
+    id.len() <= 128
+        && title.len() <= P2P_MAX_NOTE_TITLE_BYTES
+        && content.len() <= P2P_MAX_NOTE_CONTENT_BYTES
+        && color.len() <= 32
+        && checklist.len() <= P2P_MAX_NOTE_CHECKLIST_ITEMS
+        && checklist
+            .iter()
+            .all(|c| c.id.len() <= 128 && c.text.len() <= P2P_MAX_NOTE_CHECKLIST_ITEM_BYTES)
+        && attachments_len <= P2P_MAX_NOTE_ATTACHMENTS
 }
 
 fn store_encrypted_blob(hist_dir: &Path, key: &[u8; 32], blob_id: &str, data: &[u8]) -> Result<(), String> {
@@ -1050,8 +1175,20 @@ fn persist_active_conversation_locked(g: &mut P2pInner) {
     }
     g.conversations
         .sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    while g.conversations.len() > P2P_MAX_SAVED_CONVERSATIONS {
+        if let Some(evicted) = g.conversations.pop() {
+            for tr in &evicted.transfers {
+                for att in &tr.attachments {
+                    delete_encrypted_blob(&g.hist_dir, &att.id);
+                }
+            }
+            delete_conversation_file(&g.hist_dir, &evicted.id);
+        }
+    }
     if let Some(ref key) = g.hist_key {
-        let _ = save_encrypted_history(&g.hist_dir, key, &g.conversations);
+        if let Some(active) = g.conversations.iter().find(|c| &c.id == conv_id) {
+            let _ = save_single_conversation(&g.hist_dir, key, active);
+        }
     }
 }
 
@@ -1073,11 +1210,10 @@ impl P2pManager {
             vg.data_dir.join("p2p_history")
         };
         let hist_key = ensure_history_key(&hist_dir);
-        let mut conversations = hist_key
+        let conversations = hist_key
             .as_ref()
-            .map(|k| load_encrypted_history(&hist_dir, k))
+            .map(|k| load_all_conversations(&hist_dir, k))
             .unwrap_or_default();
-        conversations.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
 
         Ok(Arc::new(Self {
             vault,
@@ -1722,14 +1858,24 @@ impl P2pManager {
         match ftype {
             FRAME_CHAT_MSG => {
                 if let Ok(msg) = serde_json::from_slice::<WireChatPayload>(body) {
+                    if msg.text.is_empty()
+                        || msg.text.len() > P2P_MAX_CHAT_TEXT_BYTES
+                        || msg.id.len() > 128
+                        || msg.timestamp.len() > 64
+                    {
+                        return Ok(true);
+                    }
                     let mut g = self.lock_inner()?;
-                    g.messages.push(P2pChatMessage {
-                        id: msg.id,
-                        sender: peer_name.to_string(),
-                        from_self: false,
-                        text: msg.text,
-                        timestamp: msg.timestamp,
-                    });
+                    push_capped_message(
+                        &mut g.messages,
+                        P2pChatMessage {
+                            id: msg.id,
+                            sender: peer_name.to_string(),
+                            from_self: false,
+                            text: msg.text,
+                            timestamp: msg.timestamp,
+                        },
+                    );
                     persist_active_conversation_locked(&mut g);
                     drop(g);
                     self.emit_update();
@@ -1737,11 +1883,30 @@ impl P2pManager {
             }
             FRAME_NOTE_OFFER => {
                 if let Ok(offer) = serde_json::from_slice::<WireNoteOfferPayload>(body) {
-                    let total: u64 = offer.attachments.iter().map(|a| a.size_bytes).sum();
+                    if !valid_note_payload(
+                        &offer.id,
+                        &offer.title,
+                        &offer.content,
+                        &offer.color,
+                        &offer.checklist,
+                        offer.attachments.len(),
+                    ) {
+                        return Ok(true);
+                    }
+                    let Some(total) = offer
+                        .attachments
+                        .iter()
+                        .try_fold(0u64, |acc, a| acc.checked_add(a.size_bytes))
+                    else {
+                        return Ok(true);
+                    };
+                    if total > P2P_MAX_INCOMING_BYTES {
+                        return Ok(true);
+                    }
                     let done = offer.attachments.is_empty();
                     let mut g = self.lock_inner()?;
-                    g.transfers.insert(
-                        0,
+                    push_capped_transfer(
+                        &mut g,
                         P2pTransferItem {
                             id: offer.id,
                             direction: "in".to_string(),
@@ -1766,7 +1931,13 @@ impl P2pManager {
             }
             FRAME_FILE_OFFER => {
                 if let Ok(offer) = serde_json::from_slice::<WireFileOfferPayload>(body) {
-                    if offer.size_bytes > P2P_MAX_INCOMING_BYTES {
+                    if offer.size_bytes > P2P_MAX_INCOMING_BYTES
+                        || offer.id.len() > 128
+                        || offer.note_transfer_id.len() > 128
+                        || offer.name.len() > 512
+                        || offer.mime_type.len() > 128
+                        || offer.kind.len() > 32
+                    {
                         return Ok(true);
                     }
                     let mut g = self.lock_inner()?;
@@ -1799,8 +1970,8 @@ impl P2pManager {
                         },
                     );
                     if offer.note_transfer_id == offer.id {
-                        g.transfers.insert(
-                            0,
+                        push_capped_transfer(
+                            &mut g,
                             P2pTransferItem {
                                 id: offer.id.clone(),
                                 direction: "in".to_string(),
@@ -2323,9 +2494,7 @@ impl P2pManager {
                         delete_encrypted_blob(&g.hist_dir, &att.id);
                     }
                 }
-                if let Some(ref key) = g.hist_key {
-                    let _ = save_encrypted_history(&g.hist_dir, key, &g.conversations);
-                }
+                delete_conversation_file(&g.hist_dir, &conv_id);
             }
             if g.current_conv_id.as_deref() == Some(&conv_id) && g.status == "idle" {
                 g.messages.clear();
@@ -2347,6 +2516,10 @@ impl P2pManager {
                         delete_encrypted_blob(&g.hist_dir, &att.id);
                     }
                 }
+            }
+            let convs_path = convs_dir(&g.hist_dir);
+            if convs_path.exists() {
+                let _ = fs::remove_dir_all(&convs_path);
             }
             let hist_file = g.hist_dir.join("history.enc");
             if hist_file.exists() {
@@ -2549,6 +2722,9 @@ impl P2pManager {
         if trimmed.is_empty() {
             return Err("Mensagem vazia.".to_string());
         }
+        if trimmed.len() > P2P_MAX_CHAT_TEXT_BYTES {
+            return Err("Mensagem excede o limite de 64 KiB.".to_string());
+        }
         let id = Uuid::new_v4().to_string();
         let ts = Utc::now().to_rfc3339();
         let tx = {
@@ -2557,13 +2733,16 @@ impl P2pManager {
                 return Err("Nenhum peer conectado.".to_string());
             }
             let sender = g.device_name.clone();
-            g.messages.push(P2pChatMessage {
-                id: id.clone(),
-                sender,
-                from_self: true,
-                text: trimmed.clone(),
-                timestamp: ts.clone(),
-            });
+            push_capped_message(
+                &mut g.messages,
+                P2pChatMessage {
+                    id: id.clone(),
+                    sender,
+                    from_self: true,
+                    text: trimmed.clone(),
+                    timestamp: ts.clone(),
+                },
+            );
             persist_active_conversation_locked(&mut g);
             g.out_tx.clone()
         };
@@ -2580,6 +2759,16 @@ impl P2pManager {
     }
 
     pub fn send_note(&self, note: StickyNote, from_vault: bool) -> Result<P2pSnapshot, String> {
+        if !valid_note_payload(
+            &note.id,
+            &note.title,
+            &note.content,
+            &note.color,
+            &note.checklist,
+            note.attachments.len(),
+        ) {
+            return Err("Nota excede os limites de tamanho suportados no P2P.".to_string());
+        }
         if from_vault && !self.vault.status()?.unlocked {
             return Err("Cofre bloqueado.".to_string());
         }
@@ -2629,8 +2818,8 @@ impl P2pManager {
             if g.status != "connected" {
                 return Err("Nenhum peer conectado.".to_string());
             }
-            g.transfers.insert(
-                0,
+            push_capped_transfer(
+                &mut g,
                 P2pTransferItem {
                     id: transfer_id.clone(),
                     direction: "out".to_string(),
@@ -2719,8 +2908,8 @@ impl P2pManager {
             };
             {
                 let mut g = self.lock_inner()?;
-                g.transfers.insert(
-                    0,
+                push_capped_transfer(
+                    &mut g,
                     P2pTransferItem {
                         id: id.clone(),
                         direction: "out".to_string(),
@@ -2777,8 +2966,8 @@ impl P2pManager {
             if g.status != "connected" {
                 return Err("Nenhum peer conectado.".to_string());
             }
-            g.transfers.insert(
-                0,
+            push_capped_transfer(
+                &mut g,
                 P2pTransferItem {
                     id: id.clone(),
                     direction: "out".to_string(),
@@ -2850,16 +3039,18 @@ impl P2pManager {
         if let Some(item) = g.transfers.iter_mut().find(|t| t.id == transfer_id) {
             item.saved_to = Some(saved_to.to_string());
         }
-        let mut touched_conv = false;
+        let mut modified_ids: Vec<String> = Vec::new();
         for conv in &mut g.conversations {
             if let Some(item) = conv.transfers.iter_mut().find(|t| t.id == transfer_id) {
                 item.saved_to = Some(saved_to.to_string());
-                touched_conv = true;
+                modified_ids.push(conv.id.clone());
             }
         }
-        if touched_conv {
-            if let Some(ref key) = g.hist_key {
-                let _ = save_encrypted_history(&g.hist_dir, key, &g.conversations);
+        if let Some(ref key) = g.hist_key {
+            for cid in modified_ids {
+                if let Some(conv) = g.conversations.iter().find(|c| c.id == cid) {
+                    let _ = save_single_conversation(&g.hist_dir, key, conv);
+                }
             }
         }
     }
@@ -2925,14 +3116,17 @@ impl P2pManager {
         }
         let mut last_path = String::new();
         for (name, _mime, bytes) in blobs {
-            let out_path = dir_path.join(sanitize_filename(&name));
-            if let Ok(meta) = fs::symlink_metadata(&out_path) {
-                if meta.file_type().is_symlink() {
-                    return Err("Destino de exportação recusado (link simbólico).".to_string());
-                }
+            let (out_path, mut out_file) =
+                VaultManager::allocate_unique_export_file(&dir_path, &name)?;
+            if let Err(err) = out_file
+                .write_all(bytes.as_slice())
+                .and_then(|_| out_file.sync_all())
+                .map_err(|e| format!("Falha ao exportar arquivo recebido: {e}"))
+            {
+                drop(out_file);
+                let _ = fs::remove_file(&out_path);
+                return Err(err);
             }
-            fs::write(&out_path, bytes.as_slice())
-                .map_err(|e| format!("Falha ao exportar arquivo recebido: {e}"))?;
             last_path = out_path.to_string_lossy().to_string();
         }
         {
@@ -3153,9 +3347,14 @@ mod tests {
             persist_active_conversation_locked(&mut g);
         }
 
-        // Encrypted on-disk files must not expose plaintext chat or blob contents
-        let hist_raw = fs::read(dir.join("p2p_history").join("history.enc")).unwrap();
+        // Encrypted on-disk per-conversation files must not expose plaintext chat or blob contents
+        let conv_enc_path = dir
+            .join("p2p_history")
+            .join("convs")
+            .join(format!("{conv_id}.enc"));
+        let hist_raw = fs::read(&conv_enc_path).unwrap();
         assert!(!hist_raw.windows(secret_text.len()).any(|w| w == secret_text.as_bytes()));
+        assert!(!dir.join("p2p_history").join("history.enc").exists());
         let blob_enc_path = dir
             .join("p2p_history")
             .join("blobs")
@@ -3163,7 +3362,7 @@ mod tests {
         let blob_raw = fs::read(&blob_enc_path).unwrap();
         assert!(!blob_raw.windows(blob_bytes.len()).any(|w| w == blob_bytes.as_slice()));
 
-        // Fresh manager instance reloads encrypted history & exports encrypted blob cleanly
+        // Fresh manager instance reloads encrypted history & exports encrypted blob collision-safely
         let p2p_reloaded = P2pManager::new(vm.clone()).unwrap();
         let snap = p2p_reloaded.snapshot();
         assert_eq!(snap.conversations.len(), 1);
@@ -3174,7 +3373,14 @@ mod tests {
         let exported_file = p2p_reloaded
             .export_incoming_to_dir(&tr_id, &export_dir.to_string_lossy())
             .unwrap();
+        let exported_file_2 = p2p_reloaded
+            .export_incoming_to_dir(&tr_id, &export_dir.to_string_lossy())
+            .unwrap();
+        assert_ne!(exported_file, exported_file_2);
+        assert!(exported_file.ends_with("foto.png"));
+        assert!(exported_file_2.ends_with("foto (1).png"));
         assert_eq!(fs::read(&exported_file).unwrap(), blob_bytes);
+        assert_eq!(fs::read(&exported_file_2).unwrap(), blob_bytes);
 
         // Vault items transferred over P2P must NEVER persist plaintext/attachments into disk history
         let vault_conv_id = Uuid::new_v4().to_string();
@@ -3215,13 +3421,106 @@ mod tests {
         assert!(vconv.transfers[0].attachments.is_empty());
         assert_eq!(vconv.transfers[0].saved_to.as_deref(), Some("vault_protected"));
 
-        // Deleting conversations shreds encrypted blobs & updates history
+        // Deleting conversations shreds encrypted blobs & deletes conversation file
         p2p_reloaded.delete_conversation(vault_conv_id);
         let after_del = p2p_reloaded.delete_conversation(conv_id);
         assert!(after_del.conversations.is_empty());
         assert!(!blob_enc_path.exists());
+        assert!(!conv_enc_path.exists());
 
         let _ = fs::remove_dir_all(&export_dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p2p_legacy_history_migration_and_dos_caps() {
+        let dir = std::env::temp_dir().join(format!("lp_p2p_mig_{}", Uuid::new_v4()));
+        let vm = Arc::new(VaultManager::new(dir.clone()).unwrap());
+        let p2p_init = P2pManager::new(vm.clone()).unwrap();
+
+        let legacy_id = Uuid::new_v4().to_string();
+        let legacy_conv = SavedP2pConversation {
+            id: legacy_id.clone(),
+            peer_name: "LegacyPeer".to_string(),
+            last_room_code: "LP-1111-2222".to_string(),
+            mode: "online".to_string(),
+            created_at: Utc::now().to_rfc3339(),
+            updated_at: Utc::now().to_rfc3339(),
+            messages: vec![P2pChatMessage {
+                id: Uuid::new_v4().to_string(),
+                sender: "LegacyPeer".to_string(),
+                from_self: false,
+                text: "msg-migrada".to_string(),
+                timestamp: Utc::now().to_rfc3339(),
+            }],
+            transfers: Vec::new(),
+        };
+
+        // Write legacy single-file history.enc and confirm startup migrates it
+        {
+            let g = p2p_init.inner.lock().unwrap();
+            let key = g.hist_key.clone().unwrap();
+            let json = serde_json::to_vec(&vec![legacy_conv]).unwrap();
+            let nonce = random_bytes::<24>();
+            let ct = encrypt_aead(&key, &nonce, &json, b"LP2P-HISTORY-V1").unwrap();
+            let mut out = Vec::with_capacity(24 + ct.len());
+            out.extend_from_slice(&nonce);
+            out.extend_from_slice(&ct);
+            atomic_write(&g.hist_dir.join("history.enc"), &out).unwrap();
+        }
+
+        let p2p = P2pManager::new(vm).unwrap();
+        let snap = p2p.snapshot();
+        assert_eq!(snap.conversations.len(), 1);
+        assert_eq!(snap.conversations[0].id, legacy_id);
+        assert_eq!(snap.conversations[0].messages[0].text, "msg-migrada");
+        assert!(!dir.join("p2p_history").join("history.enc").exists());
+        assert!(dir
+            .join("p2p_history")
+            .join("convs")
+            .join(format!("{legacy_id}.enc"))
+            .exists());
+
+        // Oversized outgoing chat text is rejected
+        assert!(p2p.send_chat("x".repeat(P2P_MAX_CHAT_TEXT_BYTES + 1)).is_err());
+
+        // Oversized incoming chat / note payloads are dropped silently by frame handler
+        let big_chat = serde_json::to_vec(&WireChatPayload {
+            id: "c1".to_string(),
+            text: "a".repeat(P2P_MAX_CHAT_TEXT_BYTES + 1),
+            timestamp: Utc::now().to_rfc3339(),
+        })
+        .unwrap();
+        assert!(p2p.handle_incoming_frame("Peer", FRAME_CHAT_MSG, &big_chat).is_ok());
+
+        let big_checklist: Vec<ChecklistItem> = (0..=P2P_MAX_NOTE_CHECKLIST_ITEMS)
+            .map(|i| ChecklistItem {
+                id: format!("i{i}"),
+                text: "item".to_string(),
+                checked: false,
+                bold: false,
+                italic: false,
+                strike: false,
+                underline: false,
+            })
+            .collect();
+        let big_note = serde_json::to_vec(&WireNoteOfferPayload {
+            id: "n1".to_string(),
+            title: "DoS".to_string(),
+            content: String::new(),
+            color: "indigo".to_string(),
+            is_checklist: true,
+            checklist: big_checklist,
+            source_is_vault: false,
+            attachments: Vec::new(),
+        })
+        .unwrap();
+        assert!(p2p.handle_incoming_frame("Peer", FRAME_NOTE_OFFER, &big_note).is_ok());
+
+        let snap_after = p2p.snapshot();
+        assert!(snap_after.messages.is_empty());
+        assert!(snap_after.transfers.is_empty());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

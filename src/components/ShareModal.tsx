@@ -1,5 +1,4 @@
 import React, { useEffect, useRef, useState } from "react";
-import { open } from "@tauri-apps/plugin-dialog";
 import {
   ArrowLeft,
   Check,
@@ -216,9 +215,8 @@ export const ShareModal: React.FC<ShareModalProps> = ({
   const handleSendLocalFiles = async () => {
     setError(null);
     try {
-      const sel = await open({ multiple: true });
-      if (!sel) return;
-      const paths = Array.isArray(sel) ? sel : [sel];
+      const paths = await api.pickAuthorizedPaths(true, false);
+      if (paths.length === 0) return;
       const s = await api.p2pSendFiles(paths);
       onSnapshotUpdate(s);
       setActiveTab("inbox");
@@ -276,8 +274,8 @@ export const ShareModal: React.FC<ShareModalProps> = ({
   const handleExport = async (transferId: string) => {
     setError(null);
     try {
-      const dir = await open({ directory: true, multiple: false });
-      if (!dir || Array.isArray(dir)) return;
+      const dir = await api.pickAuthorizedExportDir();
+      if (!dir) return;
       await api.p2pExportFile(transferId, dir);
     } catch (err) {
       setError(String(err));
