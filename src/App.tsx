@@ -46,6 +46,7 @@ const DEFAULT_PREFS: AppPreferences = {
   screen_protect: true,
   stealth_trigger_enabled: true,
   protect_public_notes_on_wipe: false,
+  launch_on_startup: false,
 };
 
 function makeEmptyNote(isChecklist = false, color: StickyNote["color"] = "indigo"): StickyNote {
@@ -121,12 +122,53 @@ export const App: React.FC = () => {
   const [storeLoaded, setStoreLoaded] = useState(false);
   const [banner, setBanner] = useState<{ text: string; isError?: boolean } | null>(null);
   const [intrusionMessage, setIntrusionMessage] = useState<string | null>(null);
+  const [lockoutRemaining, setLockoutRemaining] = useState<number>(0);
+  const [recoveryPromptOpen, setRecoveryPromptOpen] = useState(false);
+  const [recoveryWantInput, setRecoveryWantInput] = useState(false);
+  const [recoveryKeyInput, setRecoveryKeyInput] = useState("");
+  const [recoveryError, setRecoveryError] = useState<string | null>(null);
+  const [recoveryBusy, setRecoveryBusy] = useState(false);
   const t = getStrings(preferences.language);
+
+  const langRef = useRef(preferences.language);
+  langRef.current = preferences.language;
+  const publicNotesRef = useRef(publicNotes);
+  publicNotesRef.current = publicNotes;
+  const detachedIdsRef = useRef(detachedIds);
+  detachedIdsRef.current = detachedIds;
 
   const prevP2pStatusRef = useRef<string>("idle");
   const stealthInFlightRef = useRef(false);
   const publicSaveTimerRef = useRef<number | null>(null);
   const vaultSaveTimerRef = useRef<number | null>(null);
+
+  const handleVaultError = useCallback((err: unknown): string => {
+    const raw = String(err);
+    const curT = getStrings(langRef.current);
+    if (raw.includes("WRONG_PASS")) {
+      return curT.wrongPassphrase;
+    }
+    const m = raw.match(/LOCKOUT:(\d+)/);
+    if (m) {
+      const secs = Math.max(1, Number(m[1]));
+      setLockoutRemaining(secs);
+      if (secs > 60) {
+        setRecoveryWantInput(false);
+        setRecoveryError(null);
+        setRecoveryPromptOpen(true);
+      }
+      return `${curT.tooManyAttemptsWait} (${secs}s)`;
+    }
+    return raw;
+  }, []);
+
+  useEffect(() => {
+    if (lockoutRemaining <= 0) return;
+    const id = window.setInterval(() => {
+      setLockoutRemaining((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [lockoutRemaining > 0]);
 
   const handleP2pSnapshot = useCallback((nextSnap: P2pSnapshot) => {
     if (
@@ -147,6 +189,12 @@ export const App: React.FC = () => {
   }, []);
 
   const loadVaultSession = useCallback(async () => {
+    setLockoutRemaining(0);
+    setQuickUnlockError(null);
+    setRecoveryPromptOpen(false);
+    setRecoveryWantInput(false);
+    setRecoveryKeyInput("");
+    setRecoveryError(null);
     const [st, manifest] = await Promise.all([
       api.getVaultStatus(),
       api.getVaultManifest(),
@@ -158,10 +206,18 @@ export const App: React.FC = () => {
   }, []);
 
   const handleLockVault = useCallback(async () => {
+    if (publicSaveTimerRef.current) {
+      window.clearTimeout(publicSaveTimerRef.current);
+      publicSaveTimerRef.current = null;
+    }
     setVaultManifest(null);
     setSearchQuery("");
-    const st = await api.lockVault();
+    const [st, store] = await Promise.all([
+      api.lockVault(),
+      api.getPublicStore(),
+    ]);
     setVaultStatus(st);
+    setPublicNotes(store.notes);
   }, []);
 
   useEffect(() => {
@@ -194,6 +250,9 @@ export const App: React.FC = () => {
       setPreferences(store.preferences);
       setStoreLoaded(true);
       setVaultStatus(st);
+      if (st.lockout_remaining_secs > 0) {
+        setLockoutRemaining(st.lockout_remaining_secs);
+      }
       if (st.unlocked) {
         const m = await api.getVaultManifest();
         setVaultManifest(m);
@@ -201,12 +260,18 @@ export const App: React.FC = () => {
 
       unlistenAutoLock = await listen("vault-auto-locked", async () => {
         setVaultManifest(null);
-        const updatedSt = await api.getVaultStatus();
+        const [updatedSt, store] = await Promise.all([
+          api.getVaultStatus(),
+          api.getPublicStore(),
+        ]);
         setVaultStatus(updatedSt);
-        flashBanner(getStrings(preferences.language).autoLockedMsg);
+        setPublicNotes(store.notes);
+        flashBanner(getStrings(langRef.current).autoLockedMsg);
       });
 
       unlistenVaultUnlocked = await listen("vault-unlocked", async () => {
+        const store = await api.getPublicStore();
+        setPublicNotes(store.notes);
         await loadVaultSession();
       });
 
@@ -220,7 +285,12 @@ export const App: React.FC = () => {
 
       unlistenIntrusion = await listen<string>("intrusion-detected", (ev) => {
         setVaultManifest(null);
-        setIntrusionMessage(ev.payload || "Aqui Não Camarada");
+        const payload = ev.payload ?? "";
+        if (payload.startsWith("LOCKOUT:")) {
+          setIntrusionMessage(handleVaultError(payload));
+        } else {
+          setIntrusionMessage(getStrings(langRef.current).securityTamperMsg);
+        }
       });
 
       unlistenPopoutClosed = await listen<string>("note-popout-closed", (ev) => {
@@ -367,7 +437,10 @@ export const App: React.FC = () => {
   };
 
   const handleStealthCandidate = useCallback(
-    async (candidate: string, onMatchedCleanup: () => void) => {
+    async (
+      candidates: string[],
+      onMatchedCleanup: (matchedPhrase: string) => StickyNote
+    ) => {
       if (
         !preferences.stealth_trigger_enabled ||
         !vaultStatus.exists ||
@@ -378,12 +451,25 @@ export const App: React.FC = () => {
       }
       stealthInFlightRef.current = true;
       try {
-        const matched = await api.stealthTryUnlock(candidate);
-        if (matched) {
-          // Immediately clear the passphrase from the normal sticky note & persist clean state
-          if (publicSaveTimerRef.current) window.clearTimeout(publicSaveTimerRef.current);
-          onMatchedCleanup();
-          await loadVaultSession();
+        for (const candidate of candidates) {
+          const matched = await api.stealthTryUnlock(candidate);
+          if (matched) {
+            if (publicSaveTimerRef.current) {
+              window.clearTimeout(publicSaveTimerRef.current);
+              publicSaveTimerRef.current = null;
+            }
+            const cleanedNote = onMatchedCleanup(candidate);
+            const cleanedList = publicNotesRef.current.map((n) =>
+              n.id === cleanedNote.id ? cleanedNote : n
+            );
+            setPublicNotes(cleanedList);
+            if (detachedIdsRef.current.length > 0) {
+              emit("note-sync", { note: cleanedNote, isVault: false }).catch(() => {});
+            }
+            await api.savePublicNotes(cleanedList);
+            await loadVaultSession();
+            break;
+          }
         }
       } catch {
         // Ignore silent check errors
@@ -408,7 +494,34 @@ export const App: React.FC = () => {
         setQuickUnlockError(t.wrongPassphrase);
       }
     } catch (err) {
-      setQuickUnlockError(String(err));
+      setQuickUnlockError(handleVaultError(err));
+    }
+  };
+
+  const handleRecoveryKeySubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!recoveryKeyInput.trim()) return;
+    setRecoveryError(null);
+    setRecoveryBusy(true);
+    try {
+      const ok = await api.tryUnlockVault(recoveryKeyInput.trim());
+      if (ok) {
+        setQuickPass("");
+        setShowQuickUnlock(false);
+        setShowSettings(false);
+        await loadVaultSession();
+      } else {
+        setRecoveryError(t.wrongPassphrase);
+      }
+    } catch (err) {
+      const raw = String(err);
+      if (raw.includes("WRONG_PASS") || raw.includes("LOCKOUT:")) {
+        setRecoveryError(t.wrongPassphrase);
+      } else {
+        setRecoveryError(raw);
+      }
+    } finally {
+      setRecoveryBusy(false);
     }
   };
 
@@ -462,7 +575,9 @@ export const App: React.FC = () => {
   }
 
   const updateNote = (updated: StickyNote) => {
-    emit("note-sync", { note: updated, isVault: isVaultView }).catch(() => {});
+    if (detachedIdsRef.current.length > 0) {
+      emit("note-sync", { note: updated, isVault: isVaultView }).catch(() => {});
+    }
     if (isVaultView && vaultManifest) {
       api.touchVaultActivity().catch(() => {});
       persistVaultNotes(
@@ -952,8 +1067,12 @@ export const App: React.FC = () => {
                 <X size={16} />
               </button>
             </div>
-            {quickUnlockError && (
-              <div className="alert-banner">{quickUnlockError}</div>
+            {(lockoutRemaining > 0 || quickUnlockError) && (
+              <div className="alert-banner">
+                {lockoutRemaining > 0
+                  ? `${t.tooManyAttemptsWait} (${lockoutRemaining}s)`
+                  : quickUnlockError}
+              </div>
             )}
             <form onSubmit={handleQuickUnlockSubmit} className="field-group">
               <input
@@ -971,6 +1090,91 @@ export const App: React.FC = () => {
                 {t.openSecureNote}
               </button>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Recovery Key Prompt Modal (triggered when wait time > 60s) */}
+      {recoveryPromptOpen && !isVaultView && (
+        <div
+          className="modal-backdrop"
+          style={{ zIndex: 99999 }}
+          onClick={() => setRecoveryPromptOpen(false)}
+        >
+          <div
+            className="modal-card"
+            style={{ maxWidth: 400 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header">
+              <div className="modal-title">
+                <KeyRound size={17} style={{ color: "var(--accent)" }} />
+                {t.recoveryPromptTitle}
+              </div>
+              <button
+                className="icon-btn"
+                onClick={() => setRecoveryPromptOpen(false)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div style={{ fontSize: 13, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+              {t.recoveryPromptBody}
+              {lockoutRemaining > 0 && (
+                <div style={{ marginTop: 6, fontWeight: 700, color: "#fca5a5" }}>
+                  {t.tooManyAttemptsWait} ({lockoutRemaining}s)
+                </div>
+              )}
+            </div>
+            {!recoveryWantInput ? (
+              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setRecoveryPromptOpen(false)}
+                >
+                  {t.recoveryPromptNo}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => setRecoveryWantInput(true)}
+                >
+                  <KeyRound size={14} /> {t.recoveryPromptYes}
+                </button>
+              </div>
+            ) : (
+              <form onSubmit={handleRecoveryKeySubmit} className="field-group">
+                {recoveryError && <div className="alert-banner">{recoveryError}</div>}
+                <input
+                  type="text"
+                  className="field-input"
+                  placeholder={t.recoveryKeyInputPlaceholder}
+                  value={recoveryKeyInput}
+                  onChange={(e) => {
+                    setRecoveryKeyInput(e.target.value);
+                    if (recoveryError) setRecoveryError(null);
+                  }}
+                  autoFocus
+                />
+                <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setRecoveryPromptOpen(false)}
+                  >
+                    {t.cancel}
+                  </button>
+                  <button
+                    type="submit"
+                    className="btn btn-primary"
+                    disabled={recoveryBusy || !recoveryKeyInput.trim()}
+                  >
+                    {t.unlockWithRecoveryBtn}
+                  </button>
+                </div>
+              </form>
+            )}
           </div>
         </div>
       )}
@@ -1029,6 +1233,7 @@ export const App: React.FC = () => {
           onPreferencesChange={handlePreferencesChange}
           onVaultStatusChange={setVaultStatus}
           onVaultUnlocked={loadVaultSession}
+          onFormatVaultError={handleVaultError}
           onVaultDestroyed={async (alsoWipedPublic) => {
             setVaultManifest(null);
             if (alsoWipedPublic) {

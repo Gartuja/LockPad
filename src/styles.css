@@ -279,6 +279,9 @@ body,
   border-radius: inherit;
   overflow: hidden;
   pointer-events: none;
+  contain: strict;
+  transform: translateZ(0);
+  will-change: transform;
   z-index: 0;
 }
 
@@ -289,6 +292,8 @@ body,
   height: 100%;
   object-fit: cover;
   pointer-events: none;
+  backface-visibility: hidden;
+  transform: translateZ(0);
   z-index: 0;
 }
 

@@ -103,18 +103,33 @@ export const PopoutNoteView: React.FC<PopoutNoteViewProps> = ({
   );
 
   const handleStealthCandidate = useCallback(
-    async (candidate: string, onMatchedCleanup: () => void) => {
+    async (
+      candidates: string[],
+      onMatchedCleanup: (matchedPhrase: string) => StickyNote
+    ) => {
       if (isVault || stealthInFlightRef.current) return;
       stealthInFlightRef.current = true;
       try {
         const store = await api.getPublicStore();
         if (!store.preferences.stealth_trigger_enabled) return;
-        const matched = await api.stealthTryUnlock(candidate);
-        if (matched) {
-          if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
-          onMatchedCleanup();
-          await emit("vault-unlocked", {});
-          await api.showMainWindow();
+        for (const candidate of candidates) {
+          const matched = await api.stealthTryUnlock(candidate);
+          if (matched) {
+            if (saveTimerRef.current) {
+              window.clearTimeout(saveTimerRef.current);
+              saveTimerRef.current = null;
+            }
+            const cleanedNote = onMatchedCleanup(candidate);
+            setNote(cleanedNote);
+            const nextNotes = store.notes.map((n) =>
+              n.id === cleanedNote.id ? cleanedNote : n
+            );
+            await api.savePublicNotes(nextNotes);
+            emit("note-sync", { note: cleanedNote, isVault: false }).catch(() => {});
+            await emit("vault-unlocked", {});
+            await api.showMainWindow();
+            break;
+          }
         }
       } catch {
         // Ignore

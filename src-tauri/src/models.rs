@@ -66,6 +66,8 @@ pub struct AppPreferences {
     #[serde(default)]
     pub onboarding_completed: bool,
     #[serde(default)]
+    pub launch_on_startup: bool,
+    #[serde(default)]
     pub recovery_salt: Option<String>,
     #[serde(default)]
     pub recovery_pubkey: Option<String>,
@@ -82,6 +84,7 @@ impl Default for AppPreferences {
             stealth_trigger_enabled: true,
             protect_public_notes_on_wipe: false,
             onboarding_completed: false,
+            launch_on_startup: false,
             recovery_salt: None,
             recovery_pubkey: None,
         }

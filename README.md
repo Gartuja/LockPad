@@ -10,7 +10,7 @@
 
 Notas adesivas flutuantes para **Windows** e **Linux** com cofre criptografado oculto, widget estilo Rainmeter na área de trabalho e compartilhamento P2P ponta a ponta pela Internet ou rede local. **100% local-first, código aberto, sem contas e sem servidores na nuvem.**
 
-[![Download](https://img.shields.io/badge/download-v2.2.6-e65c3a?style=flat-square)](https://github.com/Gartuja/LockPad/releases/latest)
+[![Download](https://img.shields.io/badge/download-v2.2.7-e65c3a?style=flat-square)](https://github.com/Gartuja/LockPad/releases/latest)
 [![Platforms](https://img.shields.io/badge/plataforma-Windows%20%7C%20Linux-3b82f6?style=flat-square)](https://github.com/Gartuja/LockPad/releases/latest)
 [![Criptografia](https://img.shields.io/badge/criptografia-Argon2id%20%2B%20XChaCha20--Poly1305-10b981?style=flat-square)](#níveis-de-segurança-e-arquitetura-criptográfica)
 [![Licença](https://img.shields.io/badge/licença-MIT-6366f1?style=flat-square)](LICENSE)

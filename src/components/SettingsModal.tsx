@@ -25,6 +25,7 @@ interface SettingsModalProps {
   onVaultStatusChange: (next: VaultStatus) => void;
   onVaultUnlocked: () => void;
   onVaultDestroyed: (alsoWipedPublic: boolean) => void;
+  onFormatVaultError?: (err: unknown) => string;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -35,6 +36,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onVaultStatusChange,
   onVaultUnlocked,
   onVaultDestroyed,
+  onFormatVaultError,
 }) => {
   const [newPass, setNewPass] = useState("");
   const [confirmPass, setConfirmPass] = useState("");
@@ -129,7 +131,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setConfirmPass("");
       setSuccess(t.passUpdated);
     } catch (err) {
-      setError(String(err));
+      setError(onFormatVaultError ? onFormatVaultError(err) : String(err));
     } finally {
       setBusy(false);
     }
@@ -147,7 +149,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         onClose();
       }
     } catch (err) {
-      setError(String(err));
+      setError(onFormatVaultError ? onFormatVaultError(err) : String(err));
     } finally {
       setBusy(false);
     }
@@ -172,7 +174,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setWipeChecked(false);
       setSuccess(t.vaultDestroyedMsg);
     } catch (err) {
-      setError(String(err));
+      setError(onFormatVaultError ? onFormatVaultError(err) : String(err));
     } finally {
       setBusy(false);
     }
@@ -305,6 +307,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               onPreferencesChange({
                 ...preferences,
                 stealth_trigger_enabled: e.target.checked,
+              })
+            }
+          />
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-info">
+            <strong>{t.launchOnStartupLabel}</strong>
+            <span>{t.launchOnStartupSub}</span>
+          </div>
+          <input
+            type="checkbox"
+            checked={Boolean(preferences.launch_on_startup)}
+            onChange={(e) =>
+              onPreferencesChange({
+                ...preferences,
+                launch_on_startup: e.target.checked,
               })
             }
           />

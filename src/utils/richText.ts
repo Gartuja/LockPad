@@ -118,6 +118,30 @@ export function htmlToPlainText(raw: string): string {
   return (div.textContent ?? "").replace(/\u200B/g, "").replace(/\r\n/g, "\n");
 }
 
+/**
+ * Strips a matched passphrase from note content so unlocking via a public note
+ * never leaves the secret typed phrase visible when the vault is locked again.
+ */
+export function stripPassphraseFromHtml(rawHtml: string, passphrase: string): string {
+  const target = passphrase.trim();
+  if (!rawHtml || !target) return sanitizeNoteHtml(rawHtml);
+
+  const plain = htmlToPlainText(rawHtml);
+  if (plain.trim() === target) {
+    return "";
+  }
+
+  const lines = plain.split(/\r?\n/);
+  const filteredLines = lines.filter((line) => line.trim() !== target);
+  if (filteredLines.length < lines.length) {
+    const joined = filteredLines.join("\n").replace(/^\n+|\n+$/g, "");
+    return joined ? escapeHtml(joined).replace(/\n/g, "<br>") : "";
+  }
+
+  const replaced = plain.split(target).join("").trim();
+  return replaced ? escapeHtml(replaced).replace(/\n/g, "<br>") : "";
+}
+
 export type FormatCmd = "bold" | "italic" | "strikeThrough" | "underline";
 
 const CMD_TAGS: Record<FormatCmd, string[]> = {

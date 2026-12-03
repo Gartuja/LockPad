@@ -20,16 +20,35 @@ import {
   Type,
   X,
 } from "lucide-react";
-import { formatBytes, pubmediaUrl, vaultBlobUrl } from "../api";
+import { api, formatBytes, pubmediaUrl, vaultBlobUrl } from "../api";
 import { getStrings } from "../i18n";
 import {
   htmlToPlainText,
   queryFormatState,
   sanitizeNoteHtml,
+  stripPassphraseFromHtml,
   toggleEditorFormat,
   type FormatCmd,
 } from "../utils/richText";
 import type { Language, NoteAttachment, NoteColor, StickyNote } from "../types";
+
+const NoteBackgroundLayer = React.memo(({ src }: { src: string }) => (
+  <div className="note-bg-wrap">
+    <img className="note-bg-media" src={src} decoding="async" alt="" />
+    <div className="note-bg-scrim" />
+  </div>
+));
+
+function resolveBgMediaUrl(raw?: string | null): string | null {
+  if (!raw) return null;
+  if (raw.startsWith("pubmedia:")) {
+    return pubmediaUrl(raw.slice("pubmedia:".length));
+  }
+  if (raw.startsWith("vault:")) {
+    return vaultBlobUrl(raw.slice("vault:".length));
+  }
+  return raw;
+}
 
 const FONT_OPTIONS: { id: string; label: string; css: string }[] = [
   { id: "sans", label: "Padrão (Inter / Segoe)", css: '"Inter", "Segoe UI", "Ubuntu", "Noto Sans", system-ui, sans-serif' },
@@ -78,7 +97,10 @@ interface NoteCardProps {
   onClosePopout?: () => void;
   isPopout?: boolean;
   isVault?: boolean;
-  onStealthCandidate?: (candidate: string, onMatchedCleanup: () => void) => void;
+  onStealthCandidate?: (
+    candidates: string[],
+    onMatchedCleanup: (matchedPhrase: string) => StickyNote
+  ) => void;
 }
 
 export const NoteCard: React.FC<NoteCardProps> = ({
@@ -160,34 +182,45 @@ export const NoteCard: React.FC<NoteCardProps> = ({
     };
   }, []);
 
-  const triggerStealthCheck = (plainText: string, previousSafeHtml: string) => {
+  const triggerStealthCheck = (plainText: string) => {
     if (!onStealthCandidate) return;
     const trimmed = plainText.trim();
     if (trimmed.length < 4) return;
     const lines = plainText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
     const lastLine = lines.length > 0 ? lines[lines.length - 1] : "";
+    const candidates = Array.from(
+      new Set([lastLine, trimmed].filter((c) => c.length >= 4))
+    );
+    if (candidates.length === 0) return;
 
-    const cleanup = () => {
-      lastDomHtmlRef.current = previousSafeHtml;
-      lastSavedHtmlRef.current = previousSafeHtml;
-      if (editorRef.current) {
-        editorRef.current.innerHTML = previousSafeHtml;
+    const cleanup = (matchedPhrase: string): StickyNote => {
+      if (debounceRef.current) {
+        window.clearTimeout(debounceRef.current);
+        debounceRef.current = null;
       }
-      onChange({
+      const cleanedHtml = stripPassphraseFromHtml(
+        noteRef.current.content,
+        matchedPhrase
+      );
+      lastDomHtmlRef.current = cleanedHtml;
+      lastSavedHtmlRef.current = cleanedHtml;
+      if (editorRef.current) {
+        editorRef.current.innerHTML = cleanedHtml;
+        editorRef.current.blur();
+      }
+      const cleanedNote: StickyNote = {
         ...noteRef.current,
-        content: previousSafeHtml,
+        content: cleanedHtml,
         updated_at: new Date().toISOString(),
-      });
+      };
+      onChange(cleanedNote);
+      return cleanedNote;
     };
 
-    if (lastLine.length >= 4 && lastLine !== trimmed) {
-      onStealthCandidate(lastLine, cleanup);
-    }
-    onStealthCandidate(trimmed, cleanup);
+    onStealthCandidate(candidates, cleanup);
   };
 
   const commitEditorHtml = (rawHtml: string, plainText: string) => {
-    const prevSafe = lastSavedHtmlRef.current;
     const cleanHtml = sanitizeNoteHtml(rawHtml);
     lastDomHtmlRef.current = cleanHtml;
 
@@ -200,8 +233,7 @@ export const NoteCard: React.FC<NoteCardProps> = ({
     if (onStealthCandidate) {
       if (debounceRef.current) window.clearTimeout(debounceRef.current);
       debounceRef.current = window.setTimeout(() => {
-        triggerStealthCheck(plainText, prevSafe);
-        lastSavedHtmlRef.current = cleanHtml;
+        triggerStealthCheck(plainText);
       }, 650);
     } else {
       lastSavedHtmlRef.current = cleanHtml;
@@ -218,10 +250,7 @@ export const NoteCard: React.FC<NoteCardProps> = ({
   const handleEditorKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (e.key === "Enter" && onStealthCandidate && editorRef.current) {
       if (debounceRef.current) window.clearTimeout(debounceRef.current);
-      triggerStealthCheck(
-        editorRef.current.innerText ?? "",
-        lastSavedHtmlRef.current
-      );
+      triggerStealthCheck(editorRef.current.innerText ?? "");
     }
   };
 
@@ -352,28 +381,36 @@ export const NoteCard: React.FC<NoteCardProps> = ({
     getCurrentWindow().startDragging().catch(() => {});
   };
 
-  const handlePickBackgroundMedia = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const bgResolvedSrc = resolveBgMediaUrl(note.background_image);
+
+  const handlePickBackgroundMedia = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
     if (!["image/jpeg", "image/png", "image/gif"].includes(file.type)) {
       return;
     }
-    if (file.size > 8 * 1024 * 1024) {
+    if (file.size > 24 * 1024 * 1024) {
       return;
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === "string") {
-        onChange({
-          ...note,
-          background_image: reader.result,
-          updated_at: new Date().toISOString(),
-        });
-        setMediaMenuOpen(false);
-      }
-    };
-    reader.readAsDataURL(file);
+    try {
+      const buf = await file.arrayBuffer();
+      const bgRef = await api.setNoteBackgroundMedia(
+        noteRef.current.id,
+        Boolean(isVault),
+        file.name,
+        file.type,
+        Array.from(new Uint8Array(buf))
+      );
+      onChange({
+        ...noteRef.current,
+        background_image: bgRef,
+        updated_at: new Date().toISOString(),
+      });
+      setMediaMenuOpen(false);
+    } catch {
+      // Ignore if locked or unsupported
+    }
   };
 
   return (
@@ -382,12 +419,7 @@ export const NoteCard: React.FC<NoteCardProps> = ({
       style={draggingOut ? { opacity: 0.72, transform: "scale(0.985)" } : undefined}
       onMouseDown={onFocus}
     >
-      {note.background_image && (
-        <div className="note-bg-wrap">
-          <img className="note-bg-media" src={note.background_image} alt="" />
-          <div className="note-bg-scrim" />
-        </div>
-      )}
+      {bgResolvedSrc && <NoteBackgroundLayer src={bgResolvedSrc} />}
       <input
         ref={fileInputRef}
         type="file"
@@ -619,7 +651,7 @@ export const NoteCard: React.FC<NoteCardProps> = ({
                       className="note-att-thumb"
                       onClick={() => setPreviewAtt(att)}
                     >
-                      <img src={src} alt={att.name} loading="lazy" />
+                      <img src={src} alt={att.name} loading="lazy" decoding="async" />
                     </div>
                   )}
                   {att.kind === "video" && (

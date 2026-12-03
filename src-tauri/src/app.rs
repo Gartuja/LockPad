@@ -104,11 +104,11 @@ impl AppRuntime {
     }
 }
 
-fn trigger_intrusion_lockdown(app: &AppHandle, runtime: &Arc<AppRuntime>, _reason: &str) {
+fn trigger_intrusion_lockdown(app: &AppHandle, runtime: &Arc<AppRuntime>, code: &str) {
     runtime.vault.lock();
     close_vault_popouts(app);
     sync_screen_protection(app, runtime);
-    let _ = app.emit("intrusion-detected", "Aqui Não Camarada — Cofre bloqueado por segurança.");
+    let _ = app.emit("intrusion-detected", code);
 }
 
 fn check_vault_intrusion(app: &AppHandle, state: &Arc<AppRuntime>, err: &str) {
@@ -117,8 +117,13 @@ fn check_vault_intrusion(app: &AppHandle, state: &Arc<AppRuntime>, err: &str) {
         || err.contains("Authentication or decryption failed")
         || err.contains("Corrupted")
         || err.contains("Invalid DEK");
-    if is_tamper || state.vault.failed_attempts_count() >= 6 {
-        trigger_intrusion_lockdown(app, state, err);
+    if is_tamper {
+        trigger_intrusion_lockdown(app, state, "TAMPER_DETECTED");
+    } else if err.starts_with("LOCKOUT:") {
+        let unlocked = state.vault.status().map(|s| s.unlocked).unwrap_or(false);
+        if unlocked {
+            trigger_intrusion_lockdown(app, state, err);
+        }
     }
 }
 
@@ -371,10 +376,17 @@ fn save_public_notes(
         .lock()
         .map_err(|_| "Lock poisoned".to_string())?;
     let mut store = VaultManager::load_public_store(&guard.data_dir)?;
-    let referenced: HashSet<String> = notes
+    let mut referenced: HashSet<String> = notes
         .iter()
         .flat_map(|n| n.attachments.iter().map(|a| a.stored_name.clone()))
         .collect();
+    for n in &notes {
+        if let Some(bg) = n.background_image.as_deref() {
+            if let Some(stored) = bg.strip_prefix("pubmedia:") {
+                referenced.insert(stored.to_string());
+            }
+        }
+    }
     let media_dir = VaultManager::public_media_dir(&guard.data_dir);
     if media_dir.exists() {
         if let Ok(entries) = std::fs::read_dir(&media_dir) {
@@ -394,12 +406,131 @@ fn save_public_notes(
     VaultManager::save_public_store(&guard.data_dir, &store)
 }
 
+#[cfg(target_os = "windows")]
+fn apply_launch_on_startup(enable: bool) -> Result<(), String> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+        KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    };
+
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let val_name: Vec<u16> = "LockPad"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            std::ptr::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            std::ptr::null(),
+            &mut hkey,
+            std::ptr::null_mut(),
+        )
+    };
+    if status != 0 {
+        return Err(format!(
+            "Falha ao configurar inicialização com o Windows ({status})."
+        ));
+    }
+
+    let res = if enable {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("Falha ao localizar executável do LockPad: {e}"))?;
+        let cmd_wide: Vec<u16> = format!("\"{}\"", exe.to_string_lossy())
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let byte_len = (cmd_wide.len() * std::mem::size_of::<u16>()) as u32;
+        let s = unsafe {
+            RegSetValueExW(
+                hkey,
+                val_name.as_ptr(),
+                0,
+                REG_SZ,
+                cmd_wide.as_ptr() as *const u8,
+                byte_len,
+            )
+        };
+        if s != 0 {
+            Err(format!(
+                "Falha ao gravar inicialização automática ({s})."
+            ))
+        } else {
+            Ok(())
+        }
+    } else {
+        let s = unsafe { RegDeleteValueW(hkey, val_name.as_ptr()) };
+        if s != 0 && s != ERROR_FILE_NOT_FOUND {
+            Err(format!(
+                "Falha ao remover inicialização automática ({s})."
+            ))
+        } else {
+            Ok(())
+        }
+    };
+
+    unsafe {
+        RegCloseKey(hkey);
+    }
+    res
+}
+
+#[cfg(target_os = "linux")]
+fn apply_launch_on_startup(enable: bool) -> Result<(), String> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    let config_root = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .ok_or_else(|| "Diretório de configuração do usuário indisponível.".to_string())?;
+    let autostart_dir = config_root.join("autostart");
+    let desktop_file = autostart_dir.join("lockpad.desktop");
+
+    if enable {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("Falha ao localizar executável do LockPad: {e}"))?;
+        std::fs::create_dir_all(&autostart_dir)
+            .map_err(|e| format!("Falha ao criar pasta autostart: {e}"))?;
+        let escaped_exe = exe.to_string_lossy().replace('"', "\\\"");
+        let content = format!(
+            "[Desktop Entry]\nType=Application\nName=LockPad\nExec=\"{escaped_exe}\"\nX-GNOME-Autostart-enabled=true\n"
+        );
+        std::fs::write(&desktop_file, content)
+            .map_err(|e| format!("Falha ao gravar autostart .desktop: {e}"))?;
+    } else if desktop_file.exists() {
+        std::fs::remove_file(&desktop_file)
+            .map_err(|e| format!("Falha ao remover autostart .desktop: {e}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn apply_launch_on_startup(_enable: bool) -> Result<(), String> {
+    Ok(())
+}
+
 #[tauri::command]
 fn save_preferences(
     app: AppHandle,
     preferences: AppPreferences,
     state: State<Arc<AppRuntime>>,
 ) -> Result<(), String> {
+    apply_launch_on_startup(preferences.launch_on_startup)?;
+
     state
         .auto_lock_seconds
         .store(preferences.auto_lock_seconds, Ordering::Relaxed);
@@ -928,6 +1059,20 @@ fn export_vault_folder(
 }
 
 #[tauri::command]
+fn set_note_background_media(
+    note_id: String,
+    is_vault: bool,
+    name: String,
+    mime_type: String,
+    bytes: Vec<u8>,
+    state: State<Arc<AppRuntime>>,
+) -> Result<String, String> {
+    state
+        .vault
+        .set_note_background_bytes(&note_id, is_vault, name, mime_type, bytes)
+}
+
+#[tauri::command]
 fn attach_public_files(
     note_id: String,
     paths: Vec<String>,
@@ -1223,6 +1368,7 @@ async fn install_github_update(
 #[tauri::command]
 fn complete_uninstall_gate(allow_uninstall: bool) {
     if allow_uninstall {
+        let _ = apply_launch_on_startup(false);
         std::process::exit(0);
     } else {
         std::process::exit(1);
@@ -1654,6 +1800,9 @@ pub fn run() {
                     let _ = win.set_always_on_top(true);
                 }
             } else {
+                if prefs.launch_on_startup {
+                    let _ = apply_launch_on_startup(true);
+                }
                 if let Some(win) = app.get_webview_window("main") {
                     apply_rounded_corners(&win);
                     let _ = win.set_always_on_top(prefs.always_on_top);
@@ -1813,6 +1962,7 @@ pub fn run() {
             set_note_window_pinned,
             set_note_window_desktop_widget,
             close_note_window,
+            set_note_background_media,
             attach_public_files,
             remove_public_attachment,
             export_public_attachment,

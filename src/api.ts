@@ -103,6 +103,20 @@ export const api = {
     }),
   closeNoteWindow: (noteId: string, isVault: boolean) =>
     invoke<void>("close_note_window", { noteId, isVault }),
+  setNoteBackgroundMedia: (
+    noteId: string,
+    isVault: boolean,
+    name: string,
+    mimeType: string,
+    bytes: number[]
+  ) =>
+    invoke<string>("set_note_background_media", {
+      noteId,
+      isVault,
+      name,
+      mimeType,
+      bytes,
+    }),
   attachPublicFiles: (noteId: string, paths: string[]) =>
     invoke<StickyNote[]>("attach_public_files", { noteId, paths }),
   removePublicAttachment: (noteId: string, attachmentId: string) =>

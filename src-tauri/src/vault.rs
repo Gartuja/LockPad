@@ -426,52 +426,53 @@ impl VaultManager {
         let mut meta = Self::load_meta(data_dir)?
             .ok_or_else(|| "Cofre ainda não configurado.".to_string())?;
 
+        // Allow unlocking immediately with the 24-character Recovery Key even during a cooldown
+        let maybe_recovery = Self::try_unwrap_with_recovery(&meta, passphrase);
         let now = Utc::now().timestamp();
-        if meta.lockout_until > now {
-            let wait = meta.lockout_until - now;
-            return Err(format!(
-                "Muitas tentativas incorretas. Aguarde {wait}s antes de tentar novamente."
-            ));
-        }
 
-        let salt_vec = B64
-            .decode(&meta.salt)
-            .map_err(|_| "Corrupted salt".to_string())?;
-        let salt: [u8; 32] = salt_vec
-            .try_into()
-            .map_err(|_| "Invalid salt length".to_string())?;
+        let dek_vec = if let Some(rec_dek) = maybe_recovery {
+            Zeroizing::new(rec_dek.to_vec())
+        } else {
+            if meta.lockout_until > now {
+                let wait = meta.lockout_until - now;
+                return Err(format!("LOCKOUT:{wait}"));
+            }
 
-        let m_kib = meta.argon2_m_kib.unwrap_or(ARGON2_LEGACY_M_KIB);
-        let t_cost = meta.argon2_t_cost.unwrap_or(ARGON2_LEGACY_T_COST);
-        let p_cost = meta.argon2_p_cost.unwrap_or(ARGON2_LEGACY_P_COST);
-        let kek = derive_kek_with_params(passphrase, &salt, m_kib, t_cost, p_cost)?;
+            let salt_vec = B64
+                .decode(&meta.salt)
+                .map_err(|_| "Corrupted salt".to_string())?;
+            let salt: [u8; 32] = salt_vec
+                .try_into()
+                .map_err(|_| "Invalid salt length".to_string())?;
 
-        let wrapped_nonce_vec = B64
-            .decode(&meta.wrapped_dek_nonce)
-            .map_err(|_| "Corrupted nonce".to_string())?;
-        let wrapped_nonce: [u8; 24] = wrapped_nonce_vec
-            .try_into()
-            .map_err(|_| "Invalid nonce length".to_string())?;
-        let wrapped_dek = B64
-            .decode(&meta.wrapped_dek)
-            .map_err(|_| "Corrupted wrapped DEK".to_string())?;
+            let m_kib = meta.argon2_m_kib.unwrap_or(ARGON2_LEGACY_M_KIB);
+            let t_cost = meta.argon2_t_cost.unwrap_or(ARGON2_LEGACY_T_COST);
+            let p_cost = meta.argon2_p_cost.unwrap_or(ARGON2_LEGACY_P_COST);
+            let kek = derive_kek_with_params(passphrase, &salt, m_kib, t_cost, p_cost)?;
 
-        let dek_vec = match decrypt_aead(&kek, &wrapped_nonce, &wrapped_dek, AAD_DEK) {
-            Ok(v) => v,
-            Err(_) => {
-                // Fallback: verify if the input is the 24-character Recovery Key
-                let maybe_recovery = Self::try_unwrap_with_recovery(&meta, passphrase);
-                if let Some(rec_dek) = maybe_recovery {
-                    Zeroizing::new(rec_dek.to_vec())
-                } else {
+            let wrapped_nonce_vec = B64
+                .decode(&meta.wrapped_dek_nonce)
+                .map_err(|_| "Corrupted nonce".to_string())?;
+            let wrapped_nonce: [u8; 24] = wrapped_nonce_vec
+                .try_into()
+                .map_err(|_| "Invalid nonce length".to_string())?;
+            let wrapped_dek = B64
+                .decode(&meta.wrapped_dek)
+                .map_err(|_| "Corrupted wrapped DEK".to_string())?;
+
+            match decrypt_aead(&kek, &wrapped_nonce, &wrapped_dek, AAD_DEK) {
+                Ok(v) => v,
+                Err(_) => {
                     meta.failed_attempts = meta.failed_attempts.saturating_add(1);
-                    if meta.failed_attempts >= 5 {
-                        let exponent = (meta.failed_attempts - 5).min(6);
-                        let delay = 5_i64 * (1_i64 << exponent);
+                    if meta.failed_attempts >= 3 {
+                        let step = (meta.failed_attempts - 2) as i64;
+                        let delay = (step * 15).min(600);
                         meta.lockout_until = now + delay;
+                        let _ = Self::save_meta(data_dir, &meta);
+                        return Err(format!("LOCKOUT:{delay}"));
                     }
                     let _ = Self::save_meta(data_dir, &meta);
-                    return Err("Frase-chave incorreta.".to_string());
+                    return Err("WRONG_PASS".to_string());
                 }
             }
         };
@@ -516,17 +517,6 @@ impl VaultManager {
         let rn: [u8; 24] = B64.decode(meta.recovery_wrapped_dek_nonce.as_ref()?).ok()?.try_into().ok()?;
         let rw = B64.decode(meta.recovery_wrapped_dek.as_ref()?).ok()?;
         unwrap_dek_with_recovery_key(candidate, &rs, &ep, &rn, &rw).ok()
-    }
-
-    pub fn failed_attempts_count(&self) -> u32 {
-        let Ok(guard) = self.inner.lock() else {
-            return 0;
-        };
-        Self::load_meta(&guard.data_dir)
-            .ok()
-            .flatten()
-            .map(|m| m.failed_attempts)
-            .unwrap_or(0)
     }
 
     pub fn try_unlock(&self, passphrase: &str) -> Result<bool, String> {
@@ -768,10 +758,17 @@ impl VaultManager {
             .manifest
             .as_mut()
             .ok_or_else(|| "Cofre bloqueado.".to_string())?;
-        let referenced: HashSet<String> = notes
+        let mut referenced: HashSet<String> = notes
             .iter()
             .flat_map(|n| n.attachments.iter().map(|a| a.id.clone()))
             .collect();
+        for n in &notes {
+            if let Some(bg) = n.background_image.as_deref() {
+                if let Some(bid) = bg.strip_prefix("vault:") {
+                    referenced.insert(bid.to_string());
+                }
+            }
+        }
         let mut orphaned_blobs: Vec<String> = Vec::new();
         manifest.note_blobs.retain(|b| {
             if referenced.contains(&b.id) {
@@ -1482,6 +1479,129 @@ impl VaultManager {
         Ok(())
     }
 
+    pub fn set_note_background_bytes(
+        &self,
+        note_id: &str,
+        is_vault: bool,
+        name: String,
+        mime_type: String,
+        bytes: Vec<u8>,
+    ) -> Result<String, String> {
+        const MAX_BG_MEDIA_BYTES: usize = 24 * 1024 * 1024;
+        if bytes.is_empty() || bytes.len() > MAX_BG_MEDIA_BYTES {
+            return Err("Imagem/GIF de fundo inválida ou maior que 24 MiB.".to_string());
+        }
+        let mime_clean = mime_type.trim().to_ascii_lowercase();
+        if !matches!(mime_clean.as_str(), "image/jpeg" | "image/png" | "image/gif") {
+            return Err("Formato de fundo não suportado (use PNG, JPEG ou GIF).".to_string());
+        }
+
+        if is_vault {
+            let (data_dir, dek) = {
+                let guard = self.inner.lock().map_err(|_| "Lock poisoned".to_string())?;
+                let dek = guard
+                    .dek
+                    .as_ref()
+                    .ok_or_else(|| "Cofre bloqueado.".to_string())?
+                    .clone();
+                (guard.data_dir.clone(), dek)
+            };
+            let vf = Self::encrypt_stream_to_blob(
+                &data_dir,
+                &dek,
+                std::io::Cursor::new(bytes),
+                sanitize_filename(&name),
+                mime_clean,
+                None,
+            )?;
+            let bg_ref = format!("vault:{}", vf.id);
+
+            let mut guard = self.inner.lock().map_err(|_| "Lock poisoned".to_string())?;
+            let manifest = guard
+                .manifest
+                .as_mut()
+                .ok_or_else(|| "Cofre bloqueado.".to_string())?;
+            let old_bg_id = manifest
+                .notes
+                .iter_mut()
+                .find(|n| n.id == note_id)
+                .and_then(|n| {
+                    let prev = n
+                        .background_image
+                        .as_deref()
+                        .and_then(|s| s.strip_prefix("vault:"))
+                        .map(|s| s.to_string());
+                    n.background_image = Some(bg_ref.clone());
+                    n.updated_at = Utc::now().to_rfc3339();
+                    prev
+                });
+            manifest.note_blobs.push(vf);
+
+            if let Some(old_id) = old_bg_id {
+                let still_used = manifest.notes.iter().any(|n| {
+                    n.attachments.iter().any(|a| a.id == old_id)
+                        || n.background_image.as_deref() == Some(&format!("vault:{old_id}"))
+                });
+                if !still_used {
+                    let mut remove_blob = None;
+                    manifest.note_blobs.retain(|b| {
+                        if b.id == old_id {
+                            remove_blob = Some(b.blob_id.clone());
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if let Some(bid) = remove_blob {
+                        let _ = remove_file_if_exists(&Self::blobs_dir(&data_dir).join(format!("{bid}.lpb")));
+                    }
+                }
+            }
+            let updated = manifest.clone();
+            Self::save_manifest(&data_dir, &dek, &updated)?;
+            guard.last_activity = Instant::now();
+            Ok(bg_ref)
+        } else {
+            let guard = self.inner.lock().map_err(|_| "Lock poisoned".to_string())?;
+            let media_dir = Self::public_media_dir(&guard.data_dir);
+            fs::create_dir_all(&media_dir).map_err(|e| format!("Create media dir failed: {e}"))?;
+            let stored_name = format!("bg_{}_{}", Uuid::new_v4(), sanitize_filename(&name));
+            let dest = media_dir.join(&stored_name);
+            fs::write(&dest, &bytes).map_err(|e| format!("Falha ao salvar fundo: {e}"))?;
+            let bg_ref = format!("pubmedia:{stored_name}");
+
+            let mut store = Self::load_public_store(&guard.data_dir)?;
+            let old_bg_name = store
+                .notes
+                .iter_mut()
+                .find(|n| n.id == note_id)
+                .and_then(|n| {
+                    let prev = n
+                        .background_image
+                        .as_deref()
+                        .and_then(|s| s.strip_prefix("pubmedia:"))
+                        .map(|s| s.to_string());
+                    n.background_image = Some(bg_ref.clone());
+                    n.updated_at = Utc::now().to_rfc3339();
+                    prev
+                });
+            if let Some(old_name) = old_bg_name {
+                let still_used = store.notes.iter().any(|n| {
+                    n.attachments.iter().any(|a| a.stored_name == old_name)
+                        || n.background_image.as_deref() == Some(&format!("pubmedia:{old_name}"))
+                });
+                if !still_used {
+                    let old_path = media_dir.join(sanitize_filename(&old_name));
+                    if old_path.exists() {
+                        let _ = fs::remove_file(&old_path);
+                    }
+                }
+            }
+            Self::save_public_store(&guard.data_dir, &store)?;
+            Ok(bg_ref)
+        }
+    }
+
     pub fn attach_public_files(
         &self,
         note_id: &str,
@@ -2103,14 +2223,43 @@ mod tests {
         assert!(!vm.status().unwrap().unlocked);
         assert!(vm.get_manifest().is_err());
 
-        // Wrong passphrase cannot unlock
-        assert!(vm.try_unlock("errada").is_err());
+        // Progressive 15s backoff after 3 failed attempts; Recovery Key unlocks even during cooldown
+        assert_eq!(vm.try_unlock("errada1").unwrap_err(), "WRONG_PASS");
+        assert_eq!(vm.try_unlock("errada2").unwrap_err(), "WRONG_PASS");
+        assert_eq!(vm.try_unlock("errada3").unwrap_err(), "LOCKOUT:15");
+        assert!(vm.try_unlock("frase-ultra-secreta").unwrap_err().starts_with("LOCKOUT:"));
         assert!(!vm.status().unwrap().unlocked);
 
         // Stealth check works cleanly without unlocking on wrong phrase
         assert!(!vm.stealth_check_and_unlock("nota comum do dia").unwrap());
+        {
+            // Clear temporary lockout meta for the stealth & lifecycle test below
+            let guard = vm.inner.lock().unwrap();
+            let mut meta = VaultManager::load_meta(&guard.data_dir).unwrap().unwrap();
+            meta.failed_attempts = 0;
+            meta.lockout_until = 0;
+            VaultManager::save_meta(&guard.data_dir, &meta).unwrap();
+        }
         assert!(vm.stealth_check_and_unlock("frase-ultra-secreta").unwrap());
         assert!(vm.status().unwrap().unlocked);
+
+        // Background GIF/image stored out-of-line in vault: ref instead of inline base64
+        let m_bg = vm.get_manifest().unwrap();
+        let bg_note_id = m_bg.notes[0].id.clone();
+        let bg_ref = vm
+            .set_note_background_bytes(
+                &bg_note_id,
+                true,
+                "anim.gif".to_string(),
+                "image/gif".to_string(),
+                b"GIF89a-test-bytes".to_vec(),
+            )
+            .unwrap();
+        assert!(bg_ref.starts_with("vault:"));
+        assert_eq!(
+            vm.get_manifest().unwrap().notes[0].background_image.as_deref(),
+            Some(bg_ref.as_str())
+        );
 
         // Create folder & import multi-chunk bytes (> 256 KiB)
         let m = vm.create_folder(None, "Documentos".to_string()).unwrap();
@@ -2159,14 +2308,17 @@ mod tests {
             .attach_vault_note_files(&note_id, vec![tmp_media.to_string_lossy().to_string()])
             .unwrap();
         assert_eq!(m3.notes[0].attachments.len(), 1);
-        assert_eq!(m3.note_blobs.len(), 1);
+        assert_eq!(m3.note_blobs.len(), 2);
         let att_id = m3.notes[0].attachments[0].id.clone();
         let (_amime, atot, adata) = vm.read_blob_range(&att_id, 0, 21).unwrap();
         assert_eq!(atot, 22);
         assert_eq!(adata.as_slice(), b"fake-mp3-payload-12345");
-        let m4 = vm.remove_vault_note_attachment(&note_id, &att_id).unwrap();
+        let mut m4 = vm.remove_vault_note_attachment(&note_id, &att_id).unwrap();
         assert!(m4.notes[0].attachments.is_empty());
-        assert!(m4.note_blobs.is_empty());
+        assert_eq!(m4.note_blobs.len(), 1);
+        m4.notes[0].background_image = None;
+        let m5 = vm.save_notes(m4.notes.clone()).unwrap();
+        assert!(m5.note_blobs.is_empty());
         let _ = fs::remove_file(&tmp_media);
 
         // Destroy requires right passphrase & confirmation
@@ -2205,7 +2357,29 @@ mod tests {
             assert!(fs::remove_dir_all(&dir).is_err());
         }
         vm.lock();
-        // Unlock & destroy using ONLY the 24-char recovery key
+        // Escalate past 60s (7 wrong tries -> LOCKOUT:75) and verify Recovery Key still unlocks immediately
+        for expected in [
+            "WRONG_PASS",
+            "WRONG_PASS",
+            "LOCKOUT:15",
+            "LOCKOUT:30",
+            "LOCKOUT:45",
+            "LOCKOUT:60",
+            "LOCKOUT:75",
+        ] {
+            let err = {
+                if expected.starts_with("LOCKOUT:") && expected != "LOCKOUT:15" {
+                    let g = vm.inner.lock().unwrap();
+                    let mut m = VaultManager::load_meta(&g.data_dir).unwrap().unwrap();
+                    m.lockout_until = 0;
+                    VaultManager::save_meta(&g.data_dir, &m).unwrap();
+                }
+                vm.try_unlock("senha-errada-loop").unwrap_err()
+            };
+            assert_eq!(err, expected);
+        }
+        assert!(vm.status().unwrap().lockout_remaining_secs > 60);
+        // Unlock & destroy using ONLY the 24-char recovery key EVEN WHILE locked out > 60s
         assert!(vm.try_unlock(&rec_key).unwrap());
         vm.lock();
         vm.verify_and_destroy_vault(&rec_key, true, true).unwrap();

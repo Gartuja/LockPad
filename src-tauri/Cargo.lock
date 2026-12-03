@@ -2052,7 +2052,7 @@ dependencies = [
 
 [[package]]
 name = "lockpad"
-version = "2.2.6"
+version = "2.2.7"
 dependencies = [
  "argon2",
  "base64 0.22.1",

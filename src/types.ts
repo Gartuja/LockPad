@@ -57,6 +57,7 @@ export interface AppPreferences {
   stealth_trigger_enabled: boolean;
   protect_public_notes_on_wipe: boolean;
   onboarding_completed?: boolean;
+  launch_on_startup?: boolean;
 }
 
 export interface PublicStore {
